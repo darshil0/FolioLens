@@ -1,4 +1,4 @@
-import { DragEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileText, Loader2, Upload } from 'lucide-react';
 import type {
   ApiHealthResponse,
@@ -42,6 +42,14 @@ const SUGGESTED_QUESTIONS = [
   'What are the payment terms and liability cap?',
 ];
 
+function makeId(prefix: string): string {
+  const uuid =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return `${prefix}-${uuid}`;
+}
+
 export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
@@ -49,6 +57,7 @@ export default function App() {
   const summaryAbortRef = useRef<AbortController | null>(null);
   const summarySeqRef = useRef(0);
   const recordsRef = useRef<LoadedPdfRecord[]>([]);
+  const summariesRef = useRef<Record<string, DocumentSummary>>({});
   const dragDepthRef = useRef(0);
 
   const [records, setRecords] = useState<LoadedPdfRecord[]>([]);
@@ -104,12 +113,28 @@ export default function App() {
     }
   });
 
-  // Keep latest records in ref for safe unmount cleanup
-  useEffect(() => {
-    recordsRef.current = records;
-  }, [records]);
+  // Single source of truth for record updates: keeps ref and state in sync
+  const commitRecords = useCallback(
+    (updater: (prev: LoadedPdfRecord[]) => LoadedPdfRecord[]) => {
+      const next = updater(recordsRef.current);
+      recordsRef.current = next;
+      setRecords(next);
+      return next;
+    },
+    []
+  );
 
-  // Clean up any in-flight search request & pdfjs workers on unmount
+  const cancelSearch = useCallback(() => {
+    searchAbortRef.current?.abort();
+    searchSeqRef.current += 1;
+    setIsSearching(false);
+  }, []);
+
+  useEffect(() => {
+    summariesRef.current = summariesByDocId;
+  }, [summariesByDocId]);
+
+  // Clean up in-flight requests & pdfjs workers on unmount
   useEffect(() => {
     return () => {
       searchAbortRef.current?.abort();
@@ -146,6 +171,22 @@ export default function App() {
     }
   }, [recentSearches]);
 
+  // Reset drag overlay if a drag ends or is cancelled outside our handlers
+  useEffect(() => {
+    const reset = () => {
+      dragDepthRef.current = 0;
+      setIsDragging(false);
+    };
+    window.addEventListener('dragend', reset);
+    window.addEventListener('drop', reset);
+    window.addEventListener('blur', reset);
+    return () => {
+      window.removeEventListener('dragend', reset);
+      window.removeEventListener('drop', reset);
+      window.removeEventListener('blur', reset);
+    };
+  }, []);
+
   const documents = useMemo(() => records.map((r) => r.meta), [records]);
   const totalPages = useMemo(
     () => documents.reduce((sum, doc) => sum + doc.pageCount, 0),
@@ -162,35 +203,41 @@ export default function App() {
     return sortMatches(filtered, sortMode, sortDirection);
   }, [allMatches, minScore, fileFilter, termFilter, sortMode, sortDirection]);
 
-  const ingestFiles = useCallback(async (fileList: File[]) => {
-    if (fileList.length === 0) return;
-    setUploadError(null);
-    setIsLoadingFiles(true);
-    try {
-      const loaded: LoadedPdfRecord[] = [];
-      const errors: string[] = [];
-      for (const file of fileList) {
-        try {
-          const rec = await loadAndIndexPdf(file);
-          loaded.push(rec);
-        } catch (err) {
-          errors.push(
-            err instanceof Error ? err.message : `Could not read "${file.name}".`
-          );
+  const ingestFiles = useCallback(
+    async (fileList: File[]) => {
+      if (fileList.length === 0) return;
+      setUploadError(null);
+      setIsLoadingFiles(true);
+      try {
+        const loaded: LoadedPdfRecord[] = [];
+        const errors: string[] = [];
+        const seen = new Set(recordsRef.current.map((r) => r.meta.name));
+        for (const file of fileList) {
+          if (seen.has(file.name)) {
+            errors.push(`"${file.name}" is already loaded.`);
+            continue;
+          }
+          try {
+            const rec = await loadAndIndexPdf(file);
+            loaded.push(rec);
+            seen.add(file.name);
+          } catch (err) {
+            errors.push(err instanceof Error ? err.message : `Could not read "${file.name}".`);
+          }
         }
+        if (loaded.length > 0) {
+          commitRecords((prev) => [...prev, ...loaded]);
+          setActiveDocId((prev) => prev ?? loaded[0].meta.id);
+        }
+        if (errors.length > 0) {
+          setUploadError(errors.join(' '));
+        }
+      } finally {
+        setIsLoadingFiles(false);
       }
-      if (loaded.length > 0) {
-        setRecords((prev) => [...prev, ...loaded]);
-        setActiveDocId((prev) => prev ?? loaded[0].meta.id);
-        setViewerPage((prev) => (prev > 0 ? prev : 1));
-      }
-      if (errors.length > 0) {
-        setUploadError(errors.join(' '));
-      }
-    } finally {
-      setIsLoadingFiles(false);
-    }
-  }, []);
+    },
+    [commitRecords]
+  );
 
   const handleUploadClick = useCallback(() => {
     fileInputRef.current?.click();
@@ -213,66 +260,68 @@ export default function App() {
         loaded.push(await loadAndIndexPdf(file));
       }
 
-      const nextRecords = [...recordsRef.current, ...loaded];
-      recordsRef.current = nextRecords;
-      setRecords(nextRecords);
+      // Functional commit reads the latest records, so concurrent uploads are kept
+      commitRecords((prev) => [...prev, ...loaded]);
       setActiveDocId((prev) => prev ?? loaded[0]?.meta.id ?? null);
-      setViewerPage((prev) => (prev > 0 ? prev : 1));
       setSidebarOpen(false);
     } catch {
       setUploadError('Could not generate the sample PDF documents.');
     } finally {
       setIsLoadingFiles(false);
     }
-  }, []);
+  }, [commitRecords]);
 
-  const handleRemoveDocument = useCallback((docId: string) => {
-    const target = recordsRef.current.find((r) => r.meta.id === docId);
-    const next = recordsRef.current.filter((r) => r.meta.id !== docId);
-    recordsRef.current = next;
-    setRecords(next);
+  const handleRemoveDocument = useCallback(
+    (docId: string) => {
+      const target = recordsRef.current.find((r) => r.meta.id === docId);
+      cancelSearch();
+      const next = commitRecords((prev) => prev.filter((r) => r.meta.id !== docId));
 
-    if (target) {
-      target.destroy().catch(() => {});
-    }
+      if (target) {
+        target.destroy().catch(() => {});
+      }
 
-    setActiveDocId((curr) => (curr === docId ? next[0]?.meta.id ?? null : curr));
-    setAllMatches((prev) => prev.filter((m) => m.fileId !== docId));
-    setFileFilter((curr) => (curr === docId ? 'all' : curr));
-    setSummariesByDocId((prev) => {
-      if (!(docId in prev)) return prev;
-      const copy = { ...prev };
-      delete copy[docId];
-      return copy;
-    });
-    if (summaryModalDocId === docId) {
-      summaryAbortRef.current?.abort();
-      setSummaryModalDocId(null);
-      setIsSummarizing(false);
-      setSummaryError(null);
-    }
+      setActiveDocId((curr) => (curr === docId ? next[0]?.meta.id ?? null : curr));
+      setAllMatches((prev) => prev.filter((m) => m.fileId !== docId));
+      setActiveMatchId((curr) =>
+        curr && allMatches.find((m) => m.id === curr)?.fileId === docId ? null : curr
+      );
+      setFileFilter((curr) => (curr === docId ? 'all' : curr));
+      setSummariesByDocId((prev) => {
+        if (!(docId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[docId];
+        return copy;
+      });
+      if (summaryModalDocId === docId) {
+        summaryAbortRef.current?.abort();
+        summarySeqRef.current += 1;
+        setSummaryModalDocId(null);
+        setIsSummarizing(false);
+        setSummaryError(null);
+      }
 
-    if (next.length === 0) {
-      searchAbortRef.current?.abort();
-      setIsSearching(false);
-      setHasSearched(false);
-      setSubmittedQuery('');
-      setTruncatedInfo(null);
-      setActiveMatchId(null);
-      setViewerPage(1);
-      setViewerHighlightQuery('');
-      setViewerExactPhrase(undefined);
-      setSearchError(null);
-    } else if (activeDocId === docId) {
-      setViewerPage(1);
-      setViewerHighlightQuery('');
-      setViewerExactPhrase(undefined);
-    }
-  }, [activeDocId, summaryModalDocId]);
+      if (next.length === 0) {
+        setHasSearched(false);
+        setSubmittedQuery('');
+        setTruncatedInfo(null);
+        setActiveMatchId(null);
+        setViewerPage(1);
+        setViewerHighlightQuery('');
+        setViewerExactPhrase(undefined);
+        setSearchError(null);
+      } else if (activeDocId === docId) {
+        setViewerPage(1);
+        setViewerHighlightQuery('');
+        setViewerExactPhrase(undefined);
+      }
+    },
+    [activeDocId, summaryModalDocId, allMatches, cancelSearch, commitRecords]
+  );
 
   const handleSearch = useCallback(
-    async (overrideQuery?: string) => {
-      const q = (overrideQuery ?? query).trim();
+    async (overrideQuery?: unknown) => {
+      const q = (typeof overrideQuery === 'string' ? overrideQuery : query).trim();
       const liveRecords = recordsRef.current;
       if (!q || liveRecords.length === 0) return;
 
@@ -358,7 +407,7 @@ export default function App() {
         }
 
         const historyEntry: SearchHistoryEntry = {
-          id: `srch-${Date.now()}`,
+          id: makeId('srch'),
           query: q,
           timestamp: Date.now(),
           docNames: liveRecords.map((r) => r.meta.name),
@@ -409,6 +458,7 @@ export default function App() {
 
   const handleReuseSearch = useCallback(
     (entry: SearchHistoryEntry) => {
+      cancelSearch();
       setQuery(entry.query);
       setSubmittedQuery(entry.query);
       setSidebarOpen(false);
@@ -442,10 +492,10 @@ export default function App() {
         setViewerExactPhrase(reusable[0].matchedPhrase || undefined);
         setViewerHighlightQuery(reusable[0].matchedPhrase || entry.query);
       } else if (liveRecords.length > 0) {
-        handleSearch(entry.query);
+        void handleSearch(entry.query);
       }
     },
-    [handleSearch]
+    [handleSearch, cancelSearch]
   );
 
   const handleExportCsv = useCallback(() => {
@@ -501,7 +551,7 @@ export default function App() {
       (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
     );
     if (dropped.length > 0) {
-      ingestFiles(dropped);
+      void ingestFiles(dropped);
     } else if (e.dataTransfer.files.length > 0) {
       setUploadError('Please drop PDF files (.pdf).');
     }
@@ -512,11 +562,6 @@ export default function App() {
     setViewerPage(page);
   }, []);
 
-  const summariesRef = useRef<Record<string, DocumentSummary>>({});
-  useEffect(() => {
-    summariesRef.current = summariesByDocId;
-  }, [summariesByDocId]);
-
   const handleOpenSummary = useCallback(async (docId: string, forceRegenerate = false) => {
     const target = recordsRef.current.find((r) => r.meta.id === docId);
     if (!target) return;
@@ -525,13 +570,14 @@ export default function App() {
     setSummaryModalDocId(docId);
     setSummaryError(null);
 
+    summaryAbortRef.current?.abort();
+
     if (!forceRegenerate && summariesRef.current[docId]) {
-      summaryAbortRef.current?.abort();
+      summarySeqRef.current += 1;
       setIsSummarizing(false);
       return;
     }
 
-    summaryAbortRef.current?.abort();
     const controller = new AbortController();
     summaryAbortRef.current = controller;
     const reqSeq = summarySeqRef.current + 1;
@@ -589,10 +635,11 @@ export default function App() {
         return;
       }
 
+      const summary: DocumentSummary = payload.summary;
       setGeminiConfigured(true);
       setSummariesByDocId((prev) => ({
         ...prev,
-        [docId]: payload.summary,
+        [docId]: summary,
       }));
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -610,6 +657,7 @@ export default function App() {
 
   const handleCloseSummary = useCallback(() => {
     summaryAbortRef.current?.abort();
+    summarySeqRef.current += 1;
     setIsSummarizing(false);
     setSummaryError(null);
     setSummaryModalDocId(null);
@@ -655,7 +703,7 @@ export default function App() {
         onChange={(e) => {
           const picked = Array.from(e.target.files ?? []);
           if (picked.length > 0) {
-            ingestFiles(picked);
+            void ingestFiles(picked);
           }
           e.target.value = '';
         }}

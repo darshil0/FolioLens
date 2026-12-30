@@ -1,0 +1,360 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI } from '@google/genai';
+import {
+  selectRelevantPagesForContext,
+  validateSearchResponsePayload,
+} from './src/utils/searchUtils.ts';
+import type { SearchApiRequest } from './src/types.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const MODEL_NAME = 'gemini-helium';
+const MAX_QUERY_LENGTH = 500;
+const MAX_DOCUMENTS = 20;
+const MAX_PAGES_PER_DOC = 2000;
+const MAX_RESULTS_DEFAULT = 12;
+
+function sanitizePromptAttr(value: string): string {
+  return value.replace(/[\r\n"=]+/g, ' ').trim();
+}
+
+function getApiKey(): string | null {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  if (!key || key === 'MY_GEMINI_API_KEY') return null;
+  return key;
+}
+
+function createGeminiClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+function extractErrorDetails(err: unknown): { status: number; message: string; raw: string } {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const lower = raw.toLowerCase();
+  const numericStatus =
+    typeof err === 'object' && err !== null && 'status' in err && Number.isFinite(Number((err as { status: unknown }).status))
+      ? Number((err as { status: unknown }).status)
+      : 500;
+
+  if (lower.includes('api_key_invalid') || lower.includes('api key not valid')) {
+    return { status: 400, message: 'API_KEY_INVALID', raw };
+  }
+  if (lower.includes('permission_denied') || numericStatus === 403) {
+    return { status: 403, message: 'PERMISSION_DENIED', raw };
+  }
+  if (lower.includes('resource_exhausted') || numericStatus === 429) {
+    return { status: 429, message: 'RESOURCE_EXHAUSTED', raw };
+  }
+  if (lower.includes('not_found') || numericStatus === 404) {
+    return { status: 404, message: 'NOT_FOUND', raw };
+  }
+  return { status: numericStatus, message: raw, raw };
+}
+
+function isRetryable(status: number, raw: string): boolean {
+  if (status === 500 || status === 502 || status === 503 || status === 504) return true;
+  if (status === 429 && !raw.toLowerCase().includes('quota')) return true;
+  return false;
+}
+
+async function callWithRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (err) {
+      const details = extractErrorDetails(err);
+      if (attempt >= maxRetries || !isRetryable(details.status, details.raw)) {
+        throw err;
+      }
+      const delayMs = 600 * Math.pow(2, attempt);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      attempt += 1;
+    }
+  }
+}
+
+const RESPONSE_SCHEMA = {
+  type: 'object',
+  properties: {
+    matches: {
+      type: 'array',
+      description: 'Most relevant passages found across the provided PDF pages, ranked highest relevance first.',
+      items: {
+        type: 'object',
+        properties: {
+          fileId: { type: 'string', description: 'Exact id of the source document as provided in the prompt.' },
+          fileName: { type: 'string', description: 'Exact file name of the source document.' },
+          pageNumber: { type: 'integer', description: 'Exact 1-indexed page number where the passage appears.' },
+          relevanceScore: {
+            type: 'integer',
+            description: 'Integer score from 0 to 100 estimating how directly this passage answers the question.',
+          },
+          matchedPhrase: {
+            type: 'string',
+            description: 'A short exact verbatim phrase (3 to 12 words) copied character-for-character from the page text to highlight in the PDF viewer.',
+          },
+          snippet: {
+            type: 'string',
+            description: 'A concise verbatim context snippet (1 to 3 sentences, max 420 characters) copied directly from that page.',
+          },
+          reason: {
+            type: 'string',
+            description: 'A clear, plain-English 1-sentence explanation of why this passage matches the question.',
+          },
+        },
+        required: ['fileId', 'fileName', 'pageNumber', 'relevanceScore', 'matchedPhrase', 'snippet', 'reason'],
+      },
+    },
+  },
+  required: ['matches'],
+};
+
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '6mb' }));
+
+  app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err && typeof err === 'object') {
+      const e = err as { type?: string; status?: number };
+      if (e.type === 'entity.too.large' || e.status === 413) {
+        res.status(413).json({
+          code: 'INVALID_REQUEST',
+          error: 'The uploaded PDF text is too large to send in one search request. Try searching fewer documents.',
+        });
+        return;
+      }
+      if (e.type === 'entity.parse.failed' || e.status === 400) {
+        res.status(400).json({
+          code: 'INVALID_REQUEST',
+          error: 'Invalid JSON payload sent to the search endpoint.',
+        });
+        return;
+      }
+    }
+    next(err);
+  });
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      geminiConfigured: getApiKey() !== null,
+      model: MODEL_NAME,
+    });
+  });
+
+  app.post('/api/search', async (req, res) => {
+    const apiKey = getApiKey();
+    if (!apiKey) {
+      res.status(503).json({
+        code: 'MISSING_API_KEY',
+        error:
+          'Gemini API key is not configured. Open Settings > Secrets to set GEMINI_API_KEY, then retry your question. You can still browse PDFs and use instant keyword highlight inside the viewer.',
+      });
+      return;
+    }
+
+    const body = req.body as Partial<SearchApiRequest> | undefined;
+    const query = typeof body?.query === 'string' ? body.query.trim() : '';
+    const documents = Array.isArray(body?.documents) ? body.documents : [];
+    const parsedMax = Number(body?.maxResults);
+    const maxResults = Math.max(
+      1,
+      Math.min(20, Number.isFinite(parsedMax) ? Math.round(parsedMax) : MAX_RESULTS_DEFAULT)
+    );
+
+    if (!query || query.length > MAX_QUERY_LENGTH) {
+      res.status(400).json({
+        code: 'INVALID_REQUEST',
+        error: `Please enter a question between 1 and ${MAX_QUERY_LENGTH} characters.`,
+      });
+      return;
+    }
+
+    if (documents.length === 0 || documents.length > MAX_DOCUMENTS) {
+      res.status(400).json({
+        code: 'INVALID_REQUEST',
+        error: `Please upload between 1 and ${MAX_DOCUMENTS} PDF documents before searching.`,
+      });
+      return;
+    }
+
+    const sanitizedDocs = documents
+      .filter((doc) => doc && typeof doc.id === 'string' && typeof doc.name === 'string' && Array.isArray(doc.pages))
+      .map((doc) => {
+        const cleanPages = doc.pages
+          .slice(0, MAX_PAGES_PER_DOC)
+          .filter((p) => p && Number.isFinite(Number(p.pageNumber)) && typeof p.text === 'string')
+          .map((p) => ({
+            pageNumber: Math.max(1, Math.min(MAX_PAGES_PER_DOC, Math.round(Number(p.pageNumber)))),
+            text: p.text,
+          }));
+        return {
+          id: sanitizePromptAttr(doc.id.slice(0, 120)),
+          name: sanitizePromptAttr(doc.name.slice(0, 200)),
+          pageCount: Math.max(
+            1,
+            Math.min(MAX_PAGES_PER_DOC, Math.round(Number(doc.pageCount) || cleanPages.length || 1))
+          ),
+          pages: cleanPages,
+        };
+      })
+      .filter((doc) => doc.id.length > 0 && doc.name.length > 0);
+
+    if (sanitizedDocs.length === 0 || sanitizedDocs.every((d) => d.pages.every((p) => !p.text.trim()))) {
+      res.status(400).json({
+        code: 'INVALID_REQUEST',
+        error: 'No readable text was extracted from these PDFs. Try uploading a text-based PDF.',
+      });
+      return;
+    }
+
+    const context = selectRelevantPagesForContext(sanitizedDocs, query);
+    const formattedDocs = context.documents
+      .map((doc) => {
+        const pageBlocks = doc.pages
+          .filter((p) => p.text.trim().length > 0)
+          .map((p) => `--- PAGE ${p.pageNumber} ---\n${p.text}`)
+          .join('\n\n');
+        return `=== DOCUMENT id="${doc.id}" name="${doc.name}" totalPages=${doc.pageCount} ===\n${pageBlocks}`;
+      })
+      .join('\n\n');
+
+    const prompt = [
+      `User question: ${query}`,
+      `Return up to ${maxResults} distinct, most relevant passages found inside the documents below.`,
+      'Include strong, moderate, and weaker partial matches when relevant so the user can filter by score, but assign honest calibrated relevanceScore integers (0-100):',
+      '- 80 to 100: directly answers the question with specific facts, rules, or numbers.',
+      '- 60 to 79: closely related context or partial answer.',
+      '- 35 to 59: weaker or tangential supporting reference.',
+      'Only cite passages that genuinely appear in the text below. Copy matchedPhrase and snippet verbatim from the exact page cited.',
+      '',
+      formattedDocs,
+    ].join('\n');
+
+    const systemInstruction =
+      'You are a careful document research assistant. Your job is to locate exact passages inside uploaded PDF text that answer the user question. Never fabricate quotes, document names, or page numbers. Every matchedPhrase must be copied verbatim (character-for-character) from the referenced page so the PDF viewer can highlight it immediately.';
+
+    try {
+      const ai = createGeminiClient(apiKey);
+      const interaction = await callWithRetry(() =>
+        ai.interactions.create({
+          model: MODEL_NAME,
+          input: prompt,
+          system_instruction: systemInstruction,
+          generation_config: { thinking_level: 'low' },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: RESPONSE_SCHEMA,
+          },
+          store: false,
+        })
+      );
+
+      const rawText = interaction.output_text?.trim() || '{"matches":[]}';
+      let parsed: { matches?: unknown[] } = {};
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          try {
+            parsed = JSON.parse(jsonMatch[0]);
+          } catch {
+            throw new Error('Model returned malformed JSON response.');
+          }
+        } else {
+          throw new Error('Model returned non-JSON response.');
+        }
+      }
+
+      const validatedMatches = validateSearchResponsePayload(
+        parsed.matches ?? [],
+        sanitizedDocs.map((d) => ({ id: d.id, name: d.name, pageCount: d.pageCount }))
+      );
+
+      res.json({
+        query,
+        matches: validatedMatches.sort((a, b) => b.relevanceScore - a.relevanceScore),
+        pagesAnalyzed: context.pagesAnalyzed,
+        totalPages: context.totalPages,
+        truncated: context.truncated,
+        model: MODEL_NAME,
+      });
+    } catch (err) {
+      const details = extractErrorDetails(err);
+      if (details.message === 'API_KEY_INVALID' || details.message === 'PERMISSION_DENIED') {
+        res.status(details.status).json({
+          code: 'INVALID_API_KEY',
+          error:
+            'The Gemini API key could not be authorized. Please check your key in Settings > Secrets and try again.',
+        });
+        return;
+      }
+      if (details.message === 'RESOURCE_EXHAUSTED') {
+        res.status(429).json({
+          code: 'RATE_LIMITED',
+          error:
+            'Gemini API quota or rate limit reached. Wait a moment or check your billing quota in Settings > Secrets.',
+        });
+        return;
+      }
+      if (details.message === 'NOT_FOUND') {
+        res.status(502).json({
+          code: 'MODEL_ERROR',
+          error: 'The configured search model was not found. Please verify server model settings.',
+        });
+        return;
+      }
+      res.status(502).json({
+        code: 'MODEL_ERROR',
+        error: 'Unable to analyze the PDFs right now. Please try again in a moment.',
+      });
+    }
+  });
+
+  if (process.env.NODE_ENV === 'production') {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('App build not found. Run npm run build first.');
+      }
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`FolioLens server listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

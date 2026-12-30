@@ -1,0 +1,98 @@
+import { Upload } from 'lucide-react';
+
+export type WorkspaceTab = 'search' | 'viewer';
+
+interface HeaderProps {
+  activeTab: WorkspaceTab;
+  hasDocuments: boolean;
+  onSelectTab: (tab: WorkspaceTab) => void;
+  onToggleSidebar: () => void;
+  onUploadClick: () => void;
+  onLoadSamples: () => void;
+}
+
+export function Header({
+  activeTab,
+  hasDocuments,
+  onSelectTab,
+  onToggleSidebar,
+  onUploadClick,
+  onLoadSamples,
+}: HeaderProps) {
+  return (
+    <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-2.5 border-b border-slate-200 bg-white px-3.5 sm:gap-8 sm:px-6">
+      {/* Zone 1: Brand wordmark (single text element) */}
+      <button
+        type="button"
+        onClick={() => onSelectTab('search')}
+        className="font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 sm:text-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 focus-visible:ring-offset-2 rounded-sm"
+      >
+        FolioLens
+      </button>
+
+      {/* Zone 2: Clean single-line navigation links */}
+      <nav
+        aria-label="Workspace views"
+        className="flex min-w-0 items-center gap-3 text-[13px] font-medium text-slate-600 sm:gap-6 sm:text-sm"
+      >
+        <button
+          type="button"
+          onClick={onToggleSidebar}
+          className="whitespace-nowrap shrink-0 border-b-2 border-transparent py-1 text-slate-600 transition-colors hover:text-slate-900 lg:hidden focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 rounded-sm"
+        >
+          Files
+        </button>
+        <button
+          type="button"
+          onClick={() => onSelectTab('search')}
+          aria-current={activeTab === 'search' ? 'page' : undefined}
+          className={`whitespace-nowrap shrink-0 border-b-2 py-1 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 rounded-sm ${
+            activeTab === 'search'
+              ? 'border-blue-800 text-slate-950 font-semibold'
+              : 'border-transparent text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          Search
+        </button>
+        <button
+          type="button"
+          onClick={() => onSelectTab('viewer')}
+          aria-current={activeTab === 'viewer' ? 'page' : undefined}
+          disabled={!hasDocuments}
+          aria-label="PDF Viewer"
+          className={`whitespace-nowrap shrink-0 border-b-2 py-1 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 rounded-sm disabled:cursor-not-allowed disabled:opacity-45 ${
+            activeTab === 'viewer'
+              ? 'border-blue-800 text-slate-950 font-semibold'
+              : 'border-transparent text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <span className="hidden sm:inline">PDF </span>Viewer
+        </button>
+        {!hasDocuments && (
+          <button
+            type="button"
+            onClick={onLoadSamples}
+            className="hidden whitespace-nowrap shrink-0 border-b-2 border-transparent py-1 text-slate-600 transition-colors hover:text-slate-900 md:inline-block focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 rounded-sm"
+          >
+            Sample PDFs
+          </button>
+        )}
+      </nav>
+
+      {/* Zone 3: Single primary action */}
+      <div className="flex items-center shrink-0">
+        <button
+          type="button"
+          onClick={onUploadClick}
+          aria-label="Upload PDFs"
+          className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-blue-800 px-3 text-[13px] font-medium text-white transition-colors hover:bg-blue-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 focus-visible:ring-offset-2 whitespace-nowrap shrink-0 sm:gap-2 sm:px-3.5 sm:text-sm"
+        >
+          <Upload className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" aria-hidden="true" />
+          <span>
+            Upload<span className="hidden sm:inline"> PDFs</span>
+          </span>
+        </button>
+      </div>
+    </header>
+  );
+}

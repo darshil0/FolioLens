@@ -1,0 +1,6 @@
+{
+  "name": "FolioLens",
+  "description": "Upload one or more PDF files, ask plain-English questions to surface relevant passages with page numbers and explanations, jump directly to highlighted pages in the built-in PDF viewer, and export matches to CSV.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

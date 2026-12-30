@@ -1,17 +1,3 @@
-### Issues Identified & Fixed
-
-1. **`npm start` runs raw TypeScript (`node server.ts`)**: Node.js 22+ does not execute `.ts` entrypoints via `node server.ts` without a loader/transpiler or compiled output (`dist/server.js`). Updated to reference the compiled build or `tsx`.
-2. **Error table ambiguities**:
-* Split `400` / `403` `INVALID_API_KEY` so HTTP status semantics are clear (`401`/`403` for unauthorized/rejected keys; `400` kept for malformed requests).
-* Flagged `413` reusing `INVALID_REQUEST` (distinct from `400` validation failures; use `PAYLOAD_TOO_LARGE` if the server supports it).
-
-
-3. **SDK & API version clarity**: Noted `@google/genai` `>= 2.3.0` and the Interactions API `steps` schema requirement (post-June 2026).
-4. **Sample PDF wording**: Clarified that the two 5-page sample PDFs are generated on demand client-side via `pdf-lib` rather than pre-bundled static assets.
-5. **Budget vs. payload size note**: Added a cross-reference between the `6 MB` JSON body limit and the `180,000` / `140,000` character prompt budgets.
-
----
-
 # FolioLens
 
 FolioLens is a web app for uploading one or more PDF files, asking plain-English questions, and reviewing the most relevant passages with exact page numbers, highlighted context snippets, and explanations of why each passage matches.

@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { Clock, FileText, Trash2, Upload, X } from 'lucide-react';
+import { AlignLeft, Clock, FileText, Trash2, Upload, X } from 'lucide-react';
 import type { PdfDocumentMeta, SearchHistoryEntry } from '../types';
 import { formatFileSize } from '../utils/searchUtils';
 
@@ -13,7 +13,10 @@ interface SidebarProps {
   onUploadClick: () => void;
   onLoadSamples: () => void;
   onSelectDocument: (docId: string) => void;
+  onSummarizeDocument: (docId: string) => void;
   onRemoveDocument: (docId: string) => void;
+  summarizingDocId?: string | null;
+  summarizedDocIds?: Set<string>;
   onReuseSearch: (entry: SearchHistoryEntry) => void;
   onRemoveSearch: (id: string) => void;
   onClearHistory: () => void;
@@ -37,7 +40,10 @@ export function Sidebar({
   onUploadClick,
   onLoadSamples,
   onSelectDocument,
+  onSummarizeDocument,
   onRemoveDocument,
+  summarizingDocId,
+  summarizedDocIds,
   onReuseSearch,
   onRemoveSearch,
   onClearHistory,
@@ -115,49 +121,71 @@ export function Sidebar({
             ) : (
               documents.map((doc) => {
                 const isActive = doc.id === activeDocId;
+                const isSummarizingThis = summarizingDocId === doc.id;
+                const hasSummary = summarizedDocIds?.has(doc.id) ?? false;
                 return (
                   <div
                     key={doc.id}
-                    className={`group flex items-start gap-2 rounded-lg border px-2.5 py-2 transition-colors ${
+                    className={`group rounded-lg border px-2.5 py-2 transition-colors ${
                       isActive
                         ? 'border-blue-200 bg-blue-50/70'
                         : 'border-transparent hover:bg-slate-50'
                     }`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => onSelectDocument(doc.id)}
-                      className="flex min-w-0 flex-1 items-start gap-2 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 rounded-sm"
-                    >
-                      <FileText
-                        className={`mt-0.5 h-4 w-4 shrink-0 ${
-                          isActive ? 'text-blue-800' : 'text-slate-400'
-                        }`}
-                        aria-hidden="true"
-                      />
-                      <span className="min-w-0 flex-1">
-                        <span
-                          className={`block truncate text-[13px] font-medium leading-4 ${
-                            isActive ? 'text-blue-950' : 'text-slate-800'
+                    <div className="flex items-start gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onSelectDocument(doc.id)}
+                        className="flex min-w-0 flex-1 items-start gap-2 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 rounded-sm"
+                      >
+                        <FileText
+                          className={`mt-0.5 h-4 w-4 shrink-0 ${
+                            isActive ? 'text-blue-800' : 'text-slate-400'
                           }`}
-                          title={doc.name}
-                        >
-                          {doc.name}
+                          aria-hidden="true"
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span
+                            className={`block truncate text-[13px] font-medium leading-4 ${
+                              isActive ? 'text-blue-950' : 'text-slate-800'
+                            }`}
+                            title={doc.name}
+                          >
+                            {doc.name}
+                          </span>
+                          <span className="mt-1 block font-mono text-[11px] tabular-nums text-slate-500">
+                            {doc.pageCount} {doc.pageCount === 1 ? 'page' : 'pages'} ·{' '}
+                            {formatFileSize(doc.sizeBytes)}
+                          </span>
                         </span>
-                        <span className="mt-1 block font-mono text-[11px] tabular-nums text-slate-500">
-                          {doc.pageCount} {doc.pageCount === 1 ? 'page' : 'pages'} ·{' '}
-                          {formatFileSize(doc.sizeBytes)}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRemoveDocument(doc.id)}
+                        aria-label={`Remove ${doc.name}`}
+                        className="shrink-0 rounded p-1 text-slate-400 opacity-70 transition-colors hover:bg-slate-200/70 hover:text-red-700 group-hover:opacity-100 focus:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <div className="mt-1.5 pl-6">
+                      <button
+                        type="button"
+                        onClick={() => onSummarizeDocument(doc.id)}
+                        aria-label={`Executive summary for ${doc.name}`}
+                        data-testid="sidebar-summary-btn"
+                        className="inline-flex items-center gap-1 rounded-sm text-xs font-medium text-blue-800 transition-colors hover:text-blue-950 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
+                      >
+                        <AlignLeft className="h-3 w-3" aria-hidden="true" />
+                        <span>
+                          {isSummarizingThis
+                            ? 'Summarizing…'
+                            : hasSummary
+                              ? 'View summary'
+                              : 'Summary'}
                         </span>
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onRemoveDocument(doc.id)}
-                      aria-label={`Remove ${doc.name}`}
-                      className="shrink-0 rounded p-1 text-slate-400 opacity-70 transition-colors hover:bg-slate-200/70 hover:text-red-700 group-hover:opacity-100 focus:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
+                      </button>
+                    </div>
                   </div>
                 );
               })

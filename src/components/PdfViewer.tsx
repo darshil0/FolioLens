@@ -1,5 +1,6 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlignLeft,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -27,6 +28,7 @@ interface PdfViewerProps {
   onNavigate: (docId: string, page: number) => void;
   onPageChange: (page: number) => void;
   onHighlightQueryChange: (value: string) => void;
+  onSummarizeDocument?: (docId: string) => void;
   onCloseMobile?: () => void;
 }
 
@@ -39,6 +41,7 @@ export function PdfViewer({
   onNavigate,
   onPageChange,
   onHighlightQueryChange,
+  onSummarizeDocument,
   onCloseMobile,
 }: PdfViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -288,6 +291,19 @@ export function PdfViewer({
                 </option>
               ))}
             </select>
+            {onSummarizeDocument && (
+              <button
+                type="button"
+                onClick={() => onSummarizeDocument(activeRecord.meta.id)}
+                aria-label={`Executive summary for ${activeRecord.meta.name}`}
+                data-testid="viewer-summary-btn"
+                title="Generate executive summary"
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
+              >
+                <AlignLeft className="h-3.5 w-3.5 text-blue-800" aria-hidden="true" />
+                <span className="hidden sm:inline">Summary</span>
+              </button>
+            )}
           </div>
 
           {/* Page navigation */}

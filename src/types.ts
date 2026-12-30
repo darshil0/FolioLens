@@ -95,3 +95,31 @@ export interface ViewerOccurrence {
   preview: string;
   matchedText: string;
 }
+
+export interface SummaryItem {
+  text: string;
+  pageNumber: number | null;
+}
+
+export interface DocumentSummary {
+  documentId: string;
+  documentName: string;
+  overview: string;
+  keyTakeaways: SummaryItem[];
+  keyFiguresAndDates: SummaryItem[];
+  actionItemsAndRisks: SummaryItem[];
+  pagesAnalyzed: number;
+  totalPages: number;
+  truncated: boolean;
+  generatedAt: number;
+  model: string;
+}
+
+export interface SummarizeApiRequest {
+  document: SearchApiDocumentPayload;
+}
+
+export interface SummarizeApiSuccessResponse {
+  summary: DocumentSummary;
+}
+

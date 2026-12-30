@@ -8,7 +8,11 @@ import {
   selectRelevantPagesForContext,
   validateSearchResponsePayload,
 } from './src/utils/searchUtils.ts';
-import type { SearchApiRequest } from './src/types.ts';
+import {
+  selectPagesForSummary,
+  validateDocumentSummaryPayload,
+} from './src/utils/summaryUtils.ts';
+import type { SearchApiRequest, SummarizeApiRequest } from './src/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -118,6 +122,94 @@ const RESPONSE_SCHEMA = {
   },
   required: ['matches'],
 };
+
+const SUMMARY_ITEM_SCHEMA = {
+  type: 'object',
+  properties: {
+    text: {
+      type: 'string',
+      description: 'A crisp, plain-English single sentence or bullet item grounded strictly in the document.',
+    },
+    pageNumber: {
+      type: 'integer',
+      description: 'Exact 1-indexed page number where this fact appears, or 0 if it applies broadly across the document.',
+    },
+  },
+  required: ['text', 'pageNumber'],
+};
+
+const SUMMARY_SCHEMA = {
+  type: 'object',
+  properties: {
+    overview: {
+      type: 'string',
+      description: 'A clear 2 to 4 sentence executive overview covering the document purpose, scope, and core conclusion.',
+    },
+    keyTakeaways: {
+      type: 'array',
+      description: 'Up to 6 most important findings, policies, or decisions from the document.',
+      items: SUMMARY_ITEM_SCHEMA,
+    },
+    keyFiguresAndDates: {
+      type: 'array',
+      description: 'Up to 6 concrete dates, deadlines, dollar amounts, percentages, limits, or retention periods. Return empty array if none appear.',
+      items: SUMMARY_ITEM_SCHEMA,
+    },
+    actionItemsAndRisks: {
+      type: 'array',
+      description: 'Up to 5 key obligations, risks, exclusions, renewal rules, or recommended follow-up actions. Return empty array if none appear.',
+      items: SUMMARY_ITEM_SCHEMA,
+    },
+  },
+  required: ['overview', 'keyTakeaways', 'keyFiguresAndDates', 'actionItemsAndRisks'],
+};
+
+function parseJsonObject<T>(rawText: string): T {
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      try {
+        return JSON.parse(jsonMatch[0]) as T;
+      } catch {
+        throw new Error('Model returned malformed JSON response.');
+      }
+    }
+    throw new Error('Model returned non-JSON response.');
+  }
+}
+
+function sendGeminiError(res: express.Response, err: unknown, fallbackMessage: string): void {
+  const details = extractErrorDetails(err);
+  if (details.message === 'API_KEY_INVALID' || details.message === 'PERMISSION_DENIED') {
+    res.status(details.status).json({
+      code: 'INVALID_API_KEY',
+      error:
+        'The Gemini API key could not be authorized. Please check your key in Settings > Secrets and try again.',
+    });
+    return;
+  }
+  if (details.message === 'RESOURCE_EXHAUSTED') {
+    res.status(429).json({
+      code: 'RATE_LIMITED',
+      error:
+        'Gemini API quota or rate limit reached. Wait a moment or check your billing quota in Settings > Secrets.',
+    });
+    return;
+  }
+  if (details.message === 'NOT_FOUND') {
+    res.status(502).json({
+      code: 'MODEL_ERROR',
+      error: 'The configured Gemini model was not found. Please verify server model settings.',
+    });
+    return;
+  }
+  res.status(502).json({
+    code: 'MODEL_ERROR',
+    error: fallbackMessage,
+  });
+}
 
 async function startServer() {
   const app = express();
@@ -268,21 +360,7 @@ async function startServer() {
       );
 
       const rawText = interaction.output_text?.trim() || '{"matches":[]}';
-      let parsed: { matches?: unknown[] } = {};
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-          try {
-            parsed = JSON.parse(jsonMatch[0]);
-          } catch {
-            throw new Error('Model returned malformed JSON response.');
-          }
-        } else {
-          throw new Error('Model returned non-JSON response.');
-        }
-      }
+      const parsed = parseJsonObject<{ matches?: unknown[] }>(rawText);
 
       const validatedMatches = validateSearchResponsePayload(
         parsed.matches ?? [],
@@ -298,34 +376,113 @@ async function startServer() {
         model: MODEL_NAME,
       });
     } catch (err) {
-      const details = extractErrorDetails(err);
-      if (details.message === 'API_KEY_INVALID' || details.message === 'PERMISSION_DENIED') {
-        res.status(details.status).json({
-          code: 'INVALID_API_KEY',
-          error:
-            'The Gemini API key could not be authorized. Please check your key in Settings > Secrets and try again.',
-        });
-        return;
-      }
-      if (details.message === 'RESOURCE_EXHAUSTED') {
-        res.status(429).json({
-          code: 'RATE_LIMITED',
-          error:
-            'Gemini API quota or rate limit reached. Wait a moment or check your billing quota in Settings > Secrets.',
-        });
-        return;
-      }
-      if (details.message === 'NOT_FOUND') {
-        res.status(502).json({
-          code: 'MODEL_ERROR',
-          error: 'The configured search model was not found. Please verify server model settings.',
-        });
-        return;
-      }
-      res.status(502).json({
-        code: 'MODEL_ERROR',
-        error: 'Unable to analyze the PDFs right now. Please try again in a moment.',
+      sendGeminiError(res, err, 'Unable to analyze the PDFs right now. Please try again in a moment.');
+    }
+  });
+
+  app.post('/api/summarize', async (req, res) => {
+    const apiKey = getApiKey();
+    if (!apiKey) {
+      res.status(503).json({
+        code: 'MISSING_API_KEY',
+        error:
+          'Gemini API key is not configured. Open Settings > Secrets to set GEMINI_API_KEY, then retry generating the summary. You can still browse PDFs and use instant keyword highlight inside the viewer.',
       });
+      return;
+    }
+
+    const body = req.body as Partial<SummarizeApiRequest> | undefined;
+    const rawDoc = body?.document;
+    if (!rawDoc || typeof rawDoc.id !== 'string' || typeof rawDoc.name !== 'string' || !Array.isArray(rawDoc.pages)) {
+      res.status(400).json({
+        code: 'INVALID_REQUEST',
+        error: 'Please provide a valid PDF document to summarize.',
+      });
+      return;
+    }
+
+    const cleanPages = rawDoc.pages
+      .slice(0, MAX_PAGES_PER_DOC)
+      .filter((p) => p && Number.isFinite(Number(p.pageNumber)) && typeof p.text === 'string')
+      .map((p) => ({
+        pageNumber: Math.max(1, Math.min(MAX_PAGES_PER_DOC, Math.round(Number(p.pageNumber)))),
+        text: p.text,
+      }));
+
+    const docId = sanitizePromptAttr(rawDoc.id.slice(0, 120));
+    const docName = sanitizePromptAttr(rawDoc.name.slice(0, 200));
+    const pageCount = Math.max(
+      1,
+      Math.min(MAX_PAGES_PER_DOC, Math.round(Number(rawDoc.pageCount) || cleanPages.length || 1))
+    );
+
+    if (!docId || !docName) {
+      res.status(400).json({
+        code: 'INVALID_REQUEST',
+        error: 'Document metadata is incomplete or invalid.',
+      });
+      return;
+    }
+
+    if (cleanPages.every((p) => !p.text.trim())) {
+      res.status(400).json({
+        code: 'INVALID_REQUEST',
+        error: 'No readable text was extracted from this PDF. Try uploading a text-based PDF.',
+      });
+      return;
+    }
+
+    const selected = selectPagesForSummary(cleanPages);
+    const pageBlocks = selected.pages
+      .map((p) => `--- PAGE ${p.pageNumber} ---\n${p.text}`)
+      .join('\n\n');
+
+    const prompt = [
+      `Summarize the following PDF document for a busy reader who needs an accurate executive briefing.`,
+      `=== DOCUMENT id="${docId}" name="${docName}" totalPages=${pageCount} ===`,
+      selected.truncated
+        ? `Note: Showing ${selected.pagesAnalyzed} representative pages out of ${pageCount} total pages.`
+        : `Showing all ${selected.pagesAnalyzed} readable pages.`,
+      '',
+      pageBlocks,
+    ].join('\n');
+
+    const systemInstruction =
+      'You are an executive document analyst. Produce a crisp, factual executive summary grounded strictly in the provided PDF text. Cite exact 1-indexed page numbers for specific bullets (or 0 if a point spans the entire document). Never invent facts, dates, amounts, or citations.';
+
+    try {
+      const ai = createGeminiClient(apiKey);
+      const interaction = await callWithRetry(() =>
+        ai.interactions.create({
+          model: MODEL_NAME,
+          input: prompt,
+          system_instruction: systemInstruction,
+          generation_config: { thinking_level: 'low' },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: SUMMARY_SCHEMA,
+          },
+          store: false,
+        })
+      );
+
+      const rawText = interaction.output_text?.trim() || '{}';
+      const parsed = parseJsonObject<Record<string, unknown>>(rawText);
+
+      const summary = validateDocumentSummaryPayload(parsed, {
+        documentId: rawDoc.id.slice(0, 120),
+        documentName: rawDoc.name.slice(0, 200),
+        pageCount,
+        pagesAnalyzed: selected.pagesAnalyzed,
+        totalPages: Math.max(pageCount, selected.totalPages),
+        truncated: selected.truncated,
+        model: MODEL_NAME,
+      });
+
+      res.json({ summary });
+    } catch (err) {
+      sendGeminiError(res, err, 'Unable to generate the executive summary right now. Please try again in a moment.');
     }
   });
 

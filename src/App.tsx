@@ -2,12 +2,14 @@ import { DragEvent, useCallback, useEffect, useMemo, useRef, useState } from 're
 import { FileText, Loader2, Upload } from 'lucide-react';
 import type {
   ApiHealthResponse,
+  DocumentSummary,
   SearchApiErrorResponse,
   SearchApiSuccessResponse,
   SearchHistoryEntry,
   SearchMatch,
   SortDirection,
   SortMode,
+  SummarizeApiSuccessResponse,
 } from './types';
 import {
   addRecentSearch,
@@ -25,6 +27,7 @@ import { SearchComposer } from './components/SearchComposer';
 import { ResultsList } from './components/ResultsList';
 import { PdfViewer } from './components/PdfViewer';
 import { ApiKeyNotice } from './components/ApiKeyNotice';
+import { SummaryModal } from './components/SummaryModal';
 
 const HISTORY_STORAGE_KEY = 'foliolens_recent_searches_v1';
 
@@ -43,6 +46,8 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
   const searchSeqRef = useRef(0);
+  const summaryAbortRef = useRef<AbortController | null>(null);
+  const summarySeqRef = useRef(0);
   const recordsRef = useRef<LoadedPdfRecord[]>([]);
   const dragDepthRef = useRef(0);
 
@@ -83,6 +88,14 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('search');
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
+  const [summariesByDocId, setSummariesByDocId] = useState<Record<string, DocumentSummary>>({});
+  const [summaryModalDocId, setSummaryModalDocId] = useState<string | null>(null);
+  const [isSummarizing, setIsSummarizing] = useState(false);
+  const [summaryError, setSummaryError] = useState<{
+    variant: 'missing' | 'error';
+    message: string;
+  } | null>(null);
+
   const [recentSearches, setRecentSearches] = useState<SearchHistoryEntry[]>(() => {
     try {
       return parseRecentSearches(window.localStorage.getItem(HISTORY_STORAGE_KEY));
@@ -100,6 +113,7 @@ export default function App() {
   useEffect(() => {
     return () => {
       searchAbortRef.current?.abort();
+      summaryAbortRef.current?.abort();
       for (const rec of recordsRef.current) {
         rec.destroy().catch(() => {});
       }
@@ -225,6 +239,18 @@ export default function App() {
     setActiveDocId((curr) => (curr === docId ? next[0]?.meta.id ?? null : curr));
     setAllMatches((prev) => prev.filter((m) => m.fileId !== docId));
     setFileFilter((curr) => (curr === docId ? 'all' : curr));
+    setSummariesByDocId((prev) => {
+      if (!(docId in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[docId];
+      return copy;
+    });
+    if (summaryModalDocId === docId) {
+      summaryAbortRef.current?.abort();
+      setSummaryModalDocId(null);
+      setIsSummarizing(false);
+      setSummaryError(null);
+    }
 
     if (next.length === 0) {
       searchAbortRef.current?.abort();
@@ -242,7 +268,7 @@ export default function App() {
       setViewerHighlightQuery('');
       setViewerExactPhrase(undefined);
     }
-  }, [activeDocId]);
+  }, [activeDocId, summaryModalDocId]);
 
   const handleSearch = useCallback(
     async (overrideQuery?: string) => {
@@ -486,6 +512,127 @@ export default function App() {
     setViewerPage(page);
   }, []);
 
+  const summariesRef = useRef<Record<string, DocumentSummary>>({});
+  useEffect(() => {
+    summariesRef.current = summariesByDocId;
+  }, [summariesByDocId]);
+
+  const handleOpenSummary = useCallback(async (docId: string, forceRegenerate = false) => {
+    const target = recordsRef.current.find((r) => r.meta.id === docId);
+    if (!target) return;
+
+    setSidebarOpen(false);
+    setSummaryModalDocId(docId);
+    setSummaryError(null);
+
+    if (!forceRegenerate && summariesRef.current[docId]) {
+      summaryAbortRef.current?.abort();
+      setIsSummarizing(false);
+      return;
+    }
+
+    summaryAbortRef.current?.abort();
+    const controller = new AbortController();
+    summaryAbortRef.current = controller;
+    const reqSeq = summarySeqRef.current + 1;
+    summarySeqRef.current = reqSeq;
+
+    setIsSummarizing(true);
+
+    try {
+      const response = await fetch('/api/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          document: {
+            id: target.meta.id,
+            name: target.meta.name,
+            pageCount: target.meta.pageCount,
+            pages: target.meta.pages,
+          },
+        }),
+      });
+
+      const rawText = await response.text();
+      let payload: SummarizeApiSuccessResponse | SearchApiErrorResponse | null = null;
+      try {
+        payload = JSON.parse(rawText) as SummarizeApiSuccessResponse | SearchApiErrorResponse;
+      } catch {
+        payload = null;
+      }
+
+      if (reqSeq !== summarySeqRef.current) return;
+
+      if (!response.ok) {
+        const errPayload = payload as SearchApiErrorResponse | null;
+        if (errPayload?.code === 'MISSING_API_KEY') {
+          setGeminiConfigured(false);
+          setDismissedMissingNotice(false);
+          setSummaryError({ variant: 'missing', message: errPayload.error });
+        } else {
+          setSummaryError({
+            variant: 'error',
+            message:
+              errPayload?.error ||
+              `Summary request failed (HTTP ${response.status}). Please try again.`,
+          });
+        }
+        return;
+      }
+
+      if (!payload || !('summary' in payload) || !payload.summary) {
+        setSummaryError({
+          variant: 'error',
+          message: 'Received an unexpected response from the summary server.',
+        });
+        return;
+      }
+
+      setGeminiConfigured(true);
+      setSummariesByDocId((prev) => ({
+        ...prev,
+        [docId]: payload.summary,
+      }));
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (reqSeq !== summarySeqRef.current) return;
+      setSummaryError({
+        variant: 'error',
+        message: 'Network error while generating the summary. Please try again.',
+      });
+    } finally {
+      if (reqSeq === summarySeqRef.current) {
+        setIsSummarizing(false);
+      }
+    }
+  }, []);
+
+  const handleCloseSummary = useCallback(() => {
+    summaryAbortRef.current?.abort();
+    setIsSummarizing(false);
+    setSummaryError(null);
+    setSummaryModalDocId(null);
+  }, []);
+
+  const handleJumpToSummaryPage = useCallback((docId: string, page: number) => {
+    setActiveDocId(docId);
+    setViewerPage(page);
+    setActiveTab('viewer');
+    setSummaryModalDocId(null);
+    setSummaryError(null);
+  }, []);
+
+  const summarizedDocIds = useMemo(
+    () => new Set(Object.keys(summariesByDocId)),
+    [summariesByDocId]
+  );
+
+  const summaryModalDoc = useMemo(
+    () => (summaryModalDocId ? documents.find((d) => d.id === summaryModalDocId) ?? null : null),
+    [documents, summaryModalDocId]
+  );
+
   const hasDocuments = records.length > 0;
   const showPersistentMissingNotice =
     geminiConfigured === false && !dismissedMissingNotice && !searchError;
@@ -559,6 +706,9 @@ export default function App() {
               setActiveTab('viewer');
             }
           }}
+          onSummarizeDocument={(docId) => handleOpenSummary(docId, false)}
+          summarizingDocId={isSummarizing ? summaryModalDocId : null}
+          summarizedDocIds={summarizedDocIds}
           onRemoveDocument={handleRemoveDocument}
           onReuseSearch={handleReuseSearch}
           onRemoveSearch={(id) =>
@@ -716,6 +866,7 @@ export default function App() {
                     setViewerHighlightQuery(val);
                     setViewerExactPhrase(undefined);
                   }}
+                  onSummarizeDocument={(docId) => handleOpenSummary(docId, false)}
                   onCloseMobile={() => setActiveTab('search')}
                 />
               </div>
@@ -723,6 +874,16 @@ export default function App() {
           )}
         </main>
       </div>
+
+      <SummaryModal
+        document={summaryModalDoc}
+        summary={summaryModalDoc ? summariesByDocId[summaryModalDoc.id] ?? null : null}
+        isLoading={isSummarizing}
+        error={summaryError}
+        onClose={handleCloseSummary}
+        onRegenerate={(docId) => handleOpenSummary(docId, true)}
+        onJumpToPage={handleJumpToSummaryPage}
+      />
     </div>
   );
 }

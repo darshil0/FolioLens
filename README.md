@@ -6,6 +6,7 @@ FolioLens is a web app for uploading one or more PDF files, asking plain-English
 
 - **Multi-PDF upload & sample documents**: Drag and drop or select multiple PDF files (up to 50 MB per file), or click **Try sample PDFs** to load two built-in 5-page sample documents immediately.
 - **Plain-English passage search**: Uses Gemini (`gemini-helium` via the `@google/genai` Interactions API on the server) to locate verbatim passages with calibrated relevance scores (`0–100`), page numbers, context snippets, and match explanations.
+- **Executive document summaries**: Click **Summary** on any document in the sidebar or in the PDF viewer toolbar to generate a structured executive briefing (overview, key takeaways, key dates/limits/figures, and obligations/risks) with clickable `p. N` links that jump directly to the cited page, clipboard copy, regenerate, and per-document caching.
 - **Graceful missing-key behavior**: If `GEMINI_API_KEY` is not set, the app loads cleanly without crashing and displays a clear notice while keeping PDF uploading, page browsing, and in-viewer keyword highlighting fully usable.
 - **Review, sort & filter**: Sort matches by relevance or page number (ascending/descending), filter out weaker matches with the minimum relevance slider, filter by document, and live-filter/highlight keywords inside snippets.
 - **Fast built-in PDF viewer**: Powered by `pdfjs-dist` with device-pixel-ratio crispness, page jump input, zoom/fit-width controls, cross-line phrase search (`Find & highlight in PDF`), and hardware-accelerated CSS highlight overlays decoupled from canvas redraws.
@@ -16,7 +17,7 @@ FolioLens is a web app for uploading one or more PDF files, asking plain-English
 ## Prerequisites
 
 - Node.js 22+
-- A `GEMINI_API_KEY` configured in your environment (or in **Settings > Secrets** when running in AI Studio) for plain-English AI passage search.
+- A `GEMINI_API_KEY` configured in your environment (or in **Settings > Secrets** when running in AI Studio) for plain-English AI passage search and executive summaries.
 
 ## Getting Started
 
@@ -52,7 +53,7 @@ FolioLens is a web app for uploading one or more PDF files, asking plain-English
 | `npm run build` | Builds the frontend bundle into `dist/` with Vite. |
 | `npm start` | Runs the server (`node server.ts`). |
 | `npm run lint` | Runs TypeScript type-checking (`tsc --noEmit`). |
-| `npx --yes tsx --test src/utils/searchUtils.test.ts` | Runs the unit test suite for search, highlighting, sorting, filtering, CSV escaping, history parsing, and payload validation. |
+| `npx --yes tsx --test src/utils/searchUtils.test.ts src/utils/summaryUtils.test.ts` | Runs the unit test suites for search, highlighting, sorting, filtering, CSV escaping, history parsing, summary page sampling, and payload validation. |
 
 ## API Endpoints
 
@@ -112,6 +113,43 @@ Analyzes extracted page text from uploaded PDFs and returns ranked, validated pa
 }
 ```
 
+### `POST /api/summarize`
+
+Generates a structured executive summary for a single uploaded PDF document.
+
+**Request body**
+
+```json
+{
+  "document": {
+    "id": "doc-1",
+    "name": "Policy.pdf",
+    "pageCount": 5,
+    "pages": [{ "pageNumber": 1, "text": "..." }]
+  }
+}
+```
+
+**Success response (`200`)**
+
+```json
+{
+  "summary": {
+    "documentId": "doc-1",
+    "documentName": "Policy.pdf",
+    "overview": "...",
+    "keyTakeaways": [{ "text": "...", "pageNumber": 2 }],
+    "keyFiguresAndDates": [{ "text": "...", "pageNumber": 3 }],
+    "actionItemsAndRisks": [{ "text": "...", "pageNumber": 4 }],
+    "pagesAnalyzed": 5,
+    "totalPages": 5,
+    "truncated": false,
+    "generatedAt": 1735518000000,
+    "model": "gemini-helium"
+  }
+}
+```
+
 **Error responses**
 
 All errors return JSON with `{ "code": string, "error": string }`:
@@ -128,32 +166,35 @@ All errors return JSON with `{ "code": string, "error": string }`:
 ## Project Structure
 
 ```text
-├── server.ts                       # Express server, /api/health, /api/search, Vite integration
+├── server.ts                       # Express server, /api/health, /api/search, /api/summarize, Vite integration
 ├── index.html                      # App shell, metadata, and Google Fonts
 ├── vite.config.ts                  # Vite configuration
 ├── src/
-│   ├── App.tsx                     # Workspace state, uploads, search requests, history, CSV export
+│   ├── App.tsx                     # Workspace state, uploads, search/summary requests, history, CSV export
 │   ├── types.ts                    # Shared TypeScript interfaces
 │   ├── index.css                   # Tailwind v4 theme and highlight overlay styles
 │   ├── components/
 │   │   ├── Header.tsx              # Top bar navigation and upload action
-│   │   ├── Sidebar.tsx             # Uploaded documents rail and persisted recent searches
+│   │   ├── Sidebar.tsx             # Uploaded documents rail (with Summary triggers) and recent searches
 │   │   ├── SearchComposer.tsx      # Plain-English question input and sample prompts
 │   │   ├── ResultsList.tsx         # Sortable, filterable passage list and CSV export control
-│   │   ├── PdfViewer.tsx           # PDF canvas renderer, page/zoom controls, and find/highlight bar
+│   │   ├── PdfViewer.tsx           # PDF canvas renderer, page/zoom controls, Summary button, and find/highlight bar
+│   │   ├── SummaryModal.tsx        # Executive summary dialog with page links, copy, and regenerate controls
 │   │   ├── HighlightedText.tsx     # Safe memoized React <mark> snippet highlighter
 │   │   └── ApiKeyNotice.tsx        # Missing-key and error notice banner
 │   └── utils/
 │       ├── pdfService.ts           # pdfjs-dist indexing, cached geometry, proportional highlight boxes
 │       ├── samplePdfs.ts           # On-demand client-side sample PDF generator (pdf-lib)
 │       ├── searchUtils.ts          # Pure search, highlight, sort, filter, CSV, and validation helpers
-│       └── searchUtils.test.ts     # Node test runner unit tests
+│       ├── searchUtils.test.ts     # Node test runner unit tests for search helpers
+│       ├── summaryUtils.ts         # Summary page sampling, payload validation, and plain-text formatter
+│       └── summaryUtils.test.ts    # Node test runner unit tests for summary helpers
 ```
 
 ## Architecture Notes
 
 - **Local PDF parsing**: Uploaded PDFs are parsed directly in the browser with `pdfjs-dist` (no files are written to disk on the server).
-- **Large document budgeting**: When total extracted text exceeds the prompt character budget (`180,000` characters, `12,000` characters per page), `selectRelevantPagesForContext` ranks pages by query-term overlap and forwards the highest-signal pages while preserving original page numbers and displaying a truncation notice.
+- **Large document budgeting**: When total extracted text exceeds the prompt character budget (`180,000` characters, `12,000` characters per page for search; `140,000` characters, `10,000` characters per page for summaries), `selectRelevantPagesForContext` ranks pages by query-term overlap and `selectPagesForSummary` evenly samples representative pages (always keeping the first and last readable pages) while preserving original page numbers and displaying a truncation notice.
 - **Fast highlight rendering**: Page text geometry is cached once during indexing. When searching inside the viewer or opening a passage, highlight rectangles are computed purely in memory using normalized offset maps (so cross-line phrases match) and proportional bold-aware glyph widths, then rendered as CSS overlays above the PDF canvas without redrawing the canvas.
 - **Exact-only match focus**: When an AI match provides a verbatim `matchedPhrase` found on the target page, the viewer highlights that exact passage cleanly rather than scattering highlights across unrelated common words.
 

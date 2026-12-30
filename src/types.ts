@@ -1,3 +1,4 @@
+/** Page numbers throughout the app are 1-based. */
 export interface PdfPageText {
   pageNumber: number;
   text: string;
@@ -8,6 +9,7 @@ export interface PdfDocumentMeta {
   name: string;
   sizeBytes: number;
   pageCount: number;
+  /** Epoch milliseconds. */
   addedAt: number;
   pages: PdfPageText[];
 }
@@ -17,22 +19,28 @@ export interface SearchMatch {
   fileId: string;
   fileName: string;
   pageNumber: number;
-  relevanceScore: number; // 0 to 100
+  /** 0 to 100. */
+  relevanceScore: number;
   snippet: string;
   matchedPhrase: string;
   reason: string;
 }
 
-export type SortMode = 'relevance' | 'page';
-export type SortDirection = 'asc' | 'desc';
+export const SORT_MODES = ['relevance', 'page'] as const;
+export type SortMode = (typeof SORT_MODES)[number];
+
+export const SORT_DIRECTIONS = ['asc', 'desc'] as const;
+export type SortDirection = (typeof SORT_DIRECTIONS)[number];
 
 export interface SearchHistoryEntry {
   id: string;
   query: string;
+  /** Epoch milliseconds. */
   timestamp: number;
   docNames: string[];
   matchCount: number;
   topScore: number | null;
+  /** Persisted to localStorage; consider capping stored matches to limit quota use. */
   matches: SearchMatch[];
 }
 
@@ -63,16 +71,22 @@ export interface SearchApiSuccessResponse {
   model: string;
 }
 
-export interface SearchApiErrorResponse {
-  code:
-    | 'MISSING_API_KEY'
-    | 'INVALID_REQUEST'
-    | 'INVALID_API_KEY'
-    | 'RATE_LIMITED'
-    | 'MODEL_ERROR'
-    | 'INTERNAL_ERROR';
+export type ApiErrorCode =
+  | 'MISSING_API_KEY'
+  | 'INVALID_REQUEST'
+  | 'INVALID_API_KEY'
+  | 'RATE_LIMITED'
+  | 'MODEL_ERROR'
+  | 'INTERNAL_ERROR';
+
+/** Shared by the search and summarize endpoints. */
+export interface ApiErrorResponse {
+  code: ApiErrorCode;
   error: string;
 }
+
+/** @deprecated Use ApiErrorResponse. */
+export type SearchApiErrorResponse = ApiErrorResponse;
 
 export interface HighlightRange {
   start: number;
@@ -98,6 +112,7 @@ export interface ViewerOccurrence {
 
 export interface SummaryItem {
   text: string;
+  /** 1-based page, or null when the model gave no page reference. */
   pageNumber: number | null;
 }
 
@@ -111,6 +126,7 @@ export interface DocumentSummary {
   pagesAnalyzed: number;
   totalPages: number;
   truncated: boolean;
+  /** Epoch milliseconds. */
   generatedAt: number;
   model: string;
 }
@@ -123,3 +139,28 @@ export interface SummarizeApiSuccessResponse {
   summary: DocumentSummary;
 }
 
+export function isApiErrorResponse(value: unknown): value is ApiErrorResponse {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as ApiErrorResponse).code === 'string' &&
+    typeof (value as ApiErrorResponse).error === 'string'
+  );
+}
+
+export function isSearchSuccess(value: unknown): value is SearchApiSuccessResponse {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    Array.isArray((value as SearchApiSuccessResponse).matches)
+  );
+}
+
+export function isSummarizeSuccess(value: unknown): value is SummarizeApiSuccessResponse {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as SummarizeApiSuccessResponse).summary === 'object' &&
+    (value as SummarizeApiSuccessResponse).summary !== null
+  );
+}

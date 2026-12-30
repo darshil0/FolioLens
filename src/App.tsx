@@ -1,15 +1,17 @@
 import { type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileText, Loader2, Upload } from 'lucide-react';
-import type {
-  ApiHealthResponse,
-  DocumentSummary,
-  SearchApiErrorResponse,
-  SearchApiSuccessResponse,
-  SearchHistoryEntry,
-  SearchMatch,
-  SortDirection,
-  SortMode,
-  SummarizeApiSuccessResponse,
+import {
+  isApiErrorResponse,
+  isSearchSuccess,
+  isSummarizeSuccess,
+  type ApiHealthResponse,
+  type DocumentSummary,
+  type SearchApiRequest,
+  type SearchHistoryEntry,
+  type SearchMatch,
+  type SortDirection,
+  type SortMode,
+  type SummarizeApiRequest,
 } from './types';
 import {
   addRecentSearch,
@@ -48,6 +50,14 @@ function makeId(prefix: string): string {
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   return `${prefix}-${uuid}`;
+}
+
+function parseJsonSafe(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
 }
 
 export default function App() {
@@ -340,46 +350,38 @@ export default function App() {
       setActiveMatchId(null);
 
       try {
+        const body: SearchApiRequest = {
+          query: q,
+          documents: liveRecords.map((r) => ({
+            id: r.meta.id,
+            name: r.meta.name,
+            pageCount: r.meta.pageCount,
+            pages: r.meta.pages,
+          })),
+          maxResults: 12,
+        };
+
         const response = await fetch('/api/search', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
-          body: JSON.stringify({
-            query: q,
-            documents: liveRecords.map((r) => ({
-              id: r.meta.id,
-              name: r.meta.name,
-              pageCount: r.meta.pageCount,
-              pages: r.meta.pages,
-            })),
-            maxResults: 12,
-          }),
+          body: JSON.stringify(body),
         });
 
-        const rawText = await response.text();
-        let payload: SearchApiSuccessResponse | SearchApiErrorResponse | null = null;
-        try {
-          payload = JSON.parse(rawText) as SearchApiSuccessResponse | SearchApiErrorResponse;
-        } catch {
-          payload = null;
-        }
+        const payload = parseJsonSafe(await response.text());
 
         if (reqSeq !== searchSeqRef.current) return;
 
         if (!response.ok) {
-          const errPayload = payload as SearchApiErrorResponse | null;
-          if (errPayload?.code === 'MISSING_API_KEY') {
+          if (isApiErrorResponse(payload) && payload.code === 'MISSING_API_KEY') {
             setGeminiConfigured(false);
             setDismissedMissingNotice(false);
-            setSearchError({
-              variant: 'missing',
-              message: errPayload.error,
-            });
+            setSearchError({ variant: 'missing', message: payload.error });
           } else {
             setSearchError({
               variant: 'error',
               message:
-                errPayload?.error ||
+                (isApiErrorResponse(payload) && payload.error) ||
                 `Search request failed (HTTP ${response.status}). Please try again.`,
             });
           }
@@ -387,7 +389,7 @@ export default function App() {
           return;
         }
 
-        if (!payload || !('matches' in payload) || !Array.isArray(payload.matches)) {
+        if (!isSearchSuccess(payload)) {
           setSearchError({
             variant: 'error',
             message: 'Received an unexpected response from the search server.',
@@ -396,7 +398,7 @@ export default function App() {
           return;
         }
 
-        const success = payload as SearchApiSuccessResponse;
+        const success = payload;
         setGeminiConfigured(true);
         setAllMatches(success.matches);
         if (success.truncated) {
@@ -586,48 +588,43 @@ export default function App() {
     setIsSummarizing(true);
 
     try {
+      const body: SummarizeApiRequest = {
+        document: {
+          id: target.meta.id,
+          name: target.meta.name,
+          pageCount: target.meta.pageCount,
+          pages: target.meta.pages,
+        },
+      };
+
       const response = await fetch('/api/summarize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: JSON.stringify({
-          document: {
-            id: target.meta.id,
-            name: target.meta.name,
-            pageCount: target.meta.pageCount,
-            pages: target.meta.pages,
-          },
-        }),
+        body: JSON.stringify(body),
       });
 
-      const rawText = await response.text();
-      let payload: SummarizeApiSuccessResponse | SearchApiErrorResponse | null = null;
-      try {
-        payload = JSON.parse(rawText) as SummarizeApiSuccessResponse | SearchApiErrorResponse;
-      } catch {
-        payload = null;
-      }
+      const payload = parseJsonSafe(await response.text());
 
       if (reqSeq !== summarySeqRef.current) return;
 
       if (!response.ok) {
-        const errPayload = payload as SearchApiErrorResponse | null;
-        if (errPayload?.code === 'MISSING_API_KEY') {
+        if (isApiErrorResponse(payload) && payload.code === 'MISSING_API_KEY') {
           setGeminiConfigured(false);
           setDismissedMissingNotice(false);
-          setSummaryError({ variant: 'missing', message: errPayload.error });
+          setSummaryError({ variant: 'missing', message: payload.error });
         } else {
           setSummaryError({
             variant: 'error',
             message:
-              errPayload?.error ||
+              (isApiErrorResponse(payload) && payload.error) ||
               `Summary request failed (HTTP ${response.status}). Please try again.`,
           });
         }
         return;
       }
 
-      if (!payload || !('summary' in payload) || !payload.summary) {
+      if (!isSummarizeSuccess(payload)) {
         setSummaryError({
           variant: 'error',
           message: 'Received an unexpected response from the summary server.',
@@ -635,12 +632,9 @@ export default function App() {
         return;
       }
 
-      const summary: DocumentSummary = payload.summary;
+      const summary = payload.summary;
       setGeminiConfigured(true);
-      setSummariesByDocId((prev) => ({
-        ...prev,
-        [docId]: summary,
-      }));
+      setSummariesByDocId((prev) => ({ ...prev, [docId]: summary }));
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (reqSeq !== summarySeqRef.current) return;
@@ -687,7 +681,7 @@ export default function App() {
 
   return (
     <div
-      className="flex h-screen flex-col overflow-hidden bg-[#F6F7F9]"
+      className="flex h-dvh flex-col overflow-hidden bg-canvas"
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}

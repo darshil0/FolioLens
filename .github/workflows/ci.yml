@@ -4,16 +4,18 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   verify:
+    name: Lint, test, build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -38,19 +40,86 @@ jobs:
       - name: Build production bundle
         run: npm run build
 
-      - name: Smoke-test server start and health endpoint
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  smoke:
+    name: Server smoke test
+    runs-on: ubuntu-latest
+    needs: verify
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Start server without an API key and check health
         env:
           PORT: 3100
           NODE_ENV: production
+          GEMINI_API_KEY: ''
         run: |
-          npx tsx server.ts &
+          npx tsx server.ts > server.log 2>&1 &
           SERVER_PID=$!
-          for i in $(seq 1 20); do
-            if curl -fsS http://localhost:3100/api/health; then
-              kill $SERVER_PID
-              exit 0
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:3100/api/health -o health.json; then
+              break
             fi
             sleep 1
           done
-          kill $SERVER_PID
-          exit 1
+
+          cat health.json
+          grep -q '"geminiConfigured":false' health.json \
+            || grep -q '"geminiConfigured": false' health.json
+
+          STATUS=$(curl -s -o /dev/null -w '%{http_code}' \
+            -X POST http://localhost:3100/api/search \
+            -H 'Content-Type: application/json' \
+            -d '{"query":"test","documents":[{"id":"d1","name":"a.pdf","pageCount":1,"pages":[{"pageNumber":1,"text":"hello"}]}]}')
+          echo "search without key returned $STATUS"
+          test "$STATUS" = "503"
+
+      - name: Show server log on failure
+        if: failure()
+        run: cat server.log || true
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high

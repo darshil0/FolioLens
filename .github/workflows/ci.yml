@@ -5,9 +5,17 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,9 +29,6 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Check server syntax
-        run: node --check server.ts
-
       - name: Type-check
         run: npm run lint
 
@@ -32,3 +37,20 @@ jobs:
 
       - name: Build production bundle
         run: npm run build
+
+      - name: Smoke-test server start and health endpoint
+        env:
+          PORT: 3100
+          NODE_ENV: production
+        run: |
+          npx tsx server.ts &
+          SERVER_PID=$!
+          for i in $(seq 1 20); do
+            if curl -fsS http://localhost:3100/api/health; then
+              kill $SERVER_PID
+              exit 0
+            fi
+            sleep 1
+          done
+          kill $SERVER_PID
+          exit 1

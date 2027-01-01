@@ -120,19 +120,12 @@ export function openPrintReport(title: string, htmlBody: string): void {
   iframe.style.width = '0';
   iframe.style.height = '0';
   iframe.style.border = '0';
-  document.body.appendChild(iframe);
 
-  const doc = iframe.contentDocument;
-  if (!doc) {
-    document.body.removeChild(iframe);
-    return;
-  }
-
-  doc.open();
-  doc.write(`<!doctype html>
+  const srcdoc = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
 <title>${escapeHtml(title)}</title>
 <style>
   @page { margin: 18mm; }
@@ -150,18 +143,35 @@ export function openPrintReport(title: string, htmlBody: string): void {
 </style>
 </head>
 <body>${htmlBody}</body>
-</html>`);
-  doc.close();
+</html>`;
 
-  const cleanup = () => {
-    window.setTimeout(() => {
-      if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-    }, 500);
+  const removeIframe = () => {
+    if (iframe.parentNode) {
+      iframe.parentNode.removeChild(iframe);
+    }
   };
 
-  iframe.contentWindow?.focus();
-  iframe.contentWindow?.print();
-  cleanup();
+  iframe.onload = () => {
+    const win = iframe.contentWindow;
+    if (!win) {
+      removeIframe();
+      return;
+    }
+    const fallbackTimer = window.setTimeout(removeIframe, 60_000);
+    win.addEventListener(
+      'afterprint',
+      () => {
+        window.clearTimeout(fallbackTimer);
+        window.setTimeout(removeIframe, 300);
+      },
+      { once: true }
+    );
+    win.focus();
+    win.print();
+  };
+
+  iframe.srcdoc = srcdoc;
+  document.body.appendChild(iframe);
 }
 
 export function escapeHtml(value: string): string {

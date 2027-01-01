@@ -36,6 +36,7 @@ interface PdfViewerProps {
   onCloseMobile?: () => void;
   idPrefix?: string;
   scopeToActiveDoc?: boolean;
+  hideLeftBorder?: boolean;
   viewerLabel?: string;
 }
 
@@ -55,12 +56,15 @@ export function PdfViewer({
   onCloseMobile,
   idPrefix = 'viewer',
   scopeToActiveDoc = false,
+  hideLeftBorder = false,
   viewerLabel = 'PDF viewer',
 }: PdfViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pageFrameRef = useRef<HTMLDivElement | null>(null);
   const renderTaskRef = useRef<{ cancel: () => void } | null>(null);
+  const pageHeightRef = useRef<number>(792);
+  const cancelPageEditRef = useRef<boolean>(false);
 
   const [zoom, setZoom] = useState<number>(1);
   const [containerWidth, setContainerWidth] = useState<number>(600);
@@ -155,7 +159,10 @@ export function PdfViewer({
     async function drawPage() {
       try {
         const pdfPage = await activeRecord!.proxy.getPage(safePage);
-        if (cancelled) return;
+        if (cancelled) {
+          if (typeof pdfPage.cleanup === 'function') pdfPage.cleanup();
+          return;
+        }
 
         const baseViewport = pdfPage.getViewport({ scale: 1 });
         const fitScale = containerWidth / Math.max(1, baseViewport.width);
@@ -178,9 +185,11 @@ export function PdfViewer({
 
         canvas.width = Math.ceil(renderViewport.width);
         canvas.height = Math.ceil(renderViewport.height);
+        const nextHeight = Math.ceil(cssViewport.height);
+        pageHeightRef.current = nextHeight;
         setPageSize({
           width: Math.ceil(cssViewport.width),
-          height: Math.ceil(cssViewport.height),
+          height: nextHeight,
         });
 
         const task = pdfPage.render({
@@ -227,13 +236,18 @@ export function PdfViewer({
     if (!firstMatch) return;
 
     const container = containerRef.current;
-    const targetTop = (firstMatch.topPct / 100) * pageSize.height;
+    const targetTop = (firstMatch.topPct / 100) * pageHeightRef.current;
     const desiredScroll = Math.max(0, targetTop - container.clientHeight * 0.3);
     container.scrollTo({ top: desiredScroll, behavior: 'smooth' });
-  }, [activeRecord?.meta.id, safePage, exactPhrase, activeRectGroup, activeOccurrenceIdx]);
+  }, [activeRecord?.meta.id, safePage, exactPhrase, activeRectGroup, activeOccurrenceIdx, highlightRects]);
 
   function commitPageInput() {
     if (!activeRecord) return;
+    if (cancelPageEditRef.current) {
+      cancelPageEditRef.current = false;
+      setPageInput(String(safePage));
+      return;
+    }
     const parsed = Number.parseInt(pageInput, 10);
     if (!Number.isFinite(parsed)) {
       setPageInput(String(safePage));
@@ -275,7 +289,9 @@ export function PdfViewer({
     <section
       aria-label={viewerLabel}
       data-viewer-id={idPrefix}
-      className="flex h-full min-h-0 flex-col border-l border-slate-200 bg-[#ECEFF3]"
+      className={`flex h-full min-h-0 flex-col bg-[#ECEFF3] ${
+        hideLeftBorder ? '' : 'border-l border-slate-200'
+      }`}
     >
       {/* Viewer toolbar */}
       <div className="shrink-0 space-y-2 border-b border-slate-200 bg-white px-3 py-2.5 sm:px-4">
@@ -345,6 +361,10 @@ export function PdfViewer({
                 onBlur={commitPageInput}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
+                    e.currentTarget.blur();
+                  } else if (e.key === 'Escape') {
+                    cancelPageEditRef.current = true;
+                    setPageInput(String(safePage));
                     e.currentTarget.blur();
                   }
                 }}

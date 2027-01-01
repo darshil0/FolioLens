@@ -327,7 +327,7 @@ export function ResultsList({
                 className="rounded-lg border border-slate-200 bg-white p-4"
                 data-testid="direct-answer-card"
               >
-                <h3 className="font-display text-xs font-semibold uppercase tracking-wide text-slate-500">
+                <h3 className="font-display text-xs font-semibold text-slate-900">
                   Direct answer
                 </h3>
                 <p className="mt-2 text-sm leading-6 text-slate-800">{answer}</p>

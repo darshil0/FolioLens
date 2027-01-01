@@ -24,6 +24,7 @@ interface SidebarProps {
   ocrDocId: string | null;
   ocrStatusText: string | null;
   mobileOpen: boolean;
+  hideDesktopRail?: boolean;
   onCloseMobile: () => void;
   onUploadClick: () => void;
   onLoadSamples: () => void;
@@ -63,6 +64,7 @@ export function Sidebar({
   ocrDocId,
   ocrStatusText,
   mobileOpen,
+  hideDesktopRail = false,
   onCloseMobile,
   onUploadClick,
   onLoadSamples,
@@ -259,11 +261,12 @@ export function Sidebar({
                           onClick={() => onRunOcrDocument(doc.id)}
                           disabled={Boolean(ocrDocId)}
                           aria-label={`Run text recognition on ${doc.name}`}
+                          title={isOcrRunning && ocrStatusText ? ocrStatusText : undefined}
                           data-testid="sidebar-ocr-btn"
-                          className="inline-flex items-center gap-1 rounded-sm text-xs font-medium text-amber-800 transition-colors hover:text-amber-950 hover:underline disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
+                          className="inline-flex max-w-full items-center gap-1 rounded-sm text-xs font-medium text-amber-800 transition-colors hover:text-amber-950 hover:underline disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
                         >
-                          <ScanText className="h-3 w-3" aria-hidden="true" />
-                          <span>
+                          <ScanText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span className="truncate">
                             {isOcrRunning
                               ? ocrStatusText || 'Running OCR…'
                               : `Run OCR (${scannedCount})`}
@@ -449,7 +452,7 @@ export function Sidebar({
   return (
     <>
       {/* Desktop rail */}
-      <div className="hidden h-full lg:block">{content}</div>
+      {!hideDesktopRail && <div className="hidden h-full lg:block">{content}</div>}
 
       {/* Mobile slide-over drawer */}
       {mobileOpen && (

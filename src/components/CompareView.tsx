@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type { LoadedPdfRecord } from '../utils/pdfService';
-import type { SearchMatch } from '../types';
+import type { ProgressState, SearchMatch } from '../types';
 import {
   comparisonToCsv,
   findMatchingPagesForTerm,
@@ -20,8 +20,11 @@ import {
   partitionMatchesByDocs,
 } from '../utils/compareUtils';
 import { buildMatchLabel, tokenizeQuery } from '../utils/searchUtils';
+import { triggerTextDownload } from '../utils/exportUtils';
+import { ApiKeyNotice } from './ApiKeyNotice';
 import { PdfViewer } from './PdfViewer';
 import { HighlightedText } from './HighlightedText';
+import { ProgressBanner } from './ProgressBanner';
 
 export type CompareMode = 'pdfs' | 'clauses';
 
@@ -39,6 +42,9 @@ interface CompareViewProps {
   submittedQuery: string;
   allMatches: SearchMatch[];
   isSearching: boolean;
+  searchProgress?: ProgressState | null;
+  searchError?: { variant: 'missing' | 'error'; message: string } | null;
+  showMissingKeyNotice?: boolean;
   hasSearched: boolean;
   suggestedQuestions: string[];
   onLeftDocChange: (docId: string, page: number) => void;
@@ -52,6 +58,9 @@ interface CompareViewProps {
   onOpenMatchInSide: (side: 'left' | 'right', match: SearchMatch) => void;
   onSearchQueryChange: (value: string) => void;
   onRunSearch: (overrideQuery?: string) => void;
+  onCancelSearch?: () => void;
+  onDismissSearchError?: () => void;
+  onDismissMissingNotice?: () => void;
   onSummarizeDocument: (docId: string) => void;
   onUploadClick: () => void;
   onLoadSamples: () => void;
@@ -77,6 +86,9 @@ export function CompareView({
   submittedQuery,
   allMatches,
   isSearching,
+  searchProgress,
+  searchError,
+  showMissingKeyNotice,
   hasSearched,
   suggestedQuestions,
   onLeftDocChange,
@@ -90,6 +102,9 @@ export function CompareView({
   onOpenMatchInSide,
   onSearchQueryChange,
   onRunSearch,
+  onCancelSearch,
+  onDismissSearchError,
+  onDismissMissingNotice,
   onSummarizeDocument,
   onUploadClick,
   onLoadSamples,
@@ -178,15 +193,11 @@ export function CompareView({
       rightMatches,
       submittedQuery || searchQuery
     )}`;
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `foliolens-compare-${new Date().toISOString().slice(0, 10)}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    triggerTextDownload(
+      csv,
+      `foliolens-compare-${new Date().toISOString().slice(0, 10)}.csv`,
+      'text/csv;charset=utf-8;'
+    );
   };
 
   const handleSearchSubmit = (e: FormEvent) => {
@@ -486,6 +497,7 @@ export function CompareView({
               onSummarizeDocument={onSummarizeDocument}
               idPrefix="compare-left"
               scopeToActiveDoc
+              hideLeftBorder
               viewerLabel={`Left PDF viewer: ${leftRecord?.meta.name ?? ''}`}
             />
           </div>
@@ -514,6 +526,23 @@ export function CompareView({
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {/* Quick search bar inside Clauses & results mode */}
           <div className="shrink-0 border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
+            {(searchError || showMissingKeyNotice) && (
+              <div className="mb-3 space-y-2">
+                {searchError && (
+                  <ApiKeyNotice
+                    variant={searchError.variant}
+                    message={searchError.message}
+                    onDismiss={onDismissSearchError}
+                  />
+                )}
+                {showMissingKeyNotice && (
+                  <ApiKeyNotice
+                    variant="missing"
+                    onDismiss={onDismissMissingNotice}
+                  />
+                )}
+              </div>
+            )}
             <form onSubmit={handleSearchSubmit} className="flex flex-col gap-2 sm:flex-row sm:items-center">
               <div className="relative flex-1">
                 <Search
@@ -604,6 +633,16 @@ export function CompareView({
                     </span>
                   </>
                 )}
+              </div>
+            )}
+            {isSearching && searchProgress && (
+              <div className="mt-3">
+                <ProgressBanner
+                  stage={searchProgress.stage}
+                  detail={searchProgress.detail}
+                  startedAt={searchProgress.startedAt}
+                  onCancel={onCancelSearch}
+                />
               </div>
             )}
           </div>

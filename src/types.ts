@@ -93,6 +93,7 @@ export interface SearchApiSuccessResponse {
 export type ApiErrorCode =
   | 'MISSING_API_KEY'
   | 'INVALID_REQUEST'
+  | 'PAYLOAD_TOO_LARGE'
   | 'INVALID_API_KEY'
   | 'RATE_LIMITED'
   | 'MODEL_ERROR'

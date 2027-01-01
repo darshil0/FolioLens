@@ -133,7 +133,7 @@ export function validateDocumentSummaryPayload(
     documentId: meta.documentId,
     documentName: meta.documentName,
     overview: overview || 'Summary could not be extracted from this document.',
-    keyTakeaways: normalizeSummaryItems(rec.keyTakeaways, maxPage, 7),
+    keyTakeaways: normalizeSummaryItems(rec.keyTakeaways, maxPage, 6),
     keyFiguresAndDates: normalizeSummaryItems(rec.keyFiguresAndDates, maxPage, 6),
     actionItemsAndRisks: normalizeSummaryItems(rec.actionItemsAndRisks, maxPage, 5),
     pagesAnalyzed: meta.pagesAnalyzed,

@@ -300,9 +300,12 @@ export default function App() {
   }, []);
 
   const documents = useMemo(() => records.map((r) => r.meta), [records]);
-  const totalPages = useMemo(
-    () => documents.reduce((sum, doc) => sum + doc.pageCount, 0),
-    [documents]
+  const selectedTotalPages = useMemo(
+    () =>
+      documents
+        .filter((doc) => selectedDocIds.has(doc.id))
+        .reduce((sum, doc) => sum + doc.pageCount, 0),
+    [documents, selectedDocIds]
   );
 
   const hasSampleDocs = useMemo(
@@ -433,8 +436,14 @@ export default function App() {
             : next[0]?.meta.id ?? null
           : curr
       );
-      if (compareLeftDocId === docId) setCompareLeftPage(1);
-      if (compareRightDocId === docId) setCompareRightPage(1);
+      if (compareLeftDocId === docId) {
+        setCompareLeftPage(1);
+        setCompareLeftExactPhrase(undefined);
+      }
+      if (compareRightDocId === docId) {
+        setCompareRightPage(1);
+        setCompareRightExactPhrase(undefined);
+      }
       setAllMatches((prev) => prev.filter((m) => m.fileId !== docId));
       setActiveMatchId((curr) =>
         curr && allMatches.find((m) => m.id === curr)?.fileId === docId ? null : curr
@@ -451,12 +460,14 @@ export default function App() {
         summarySeqRef.current += 1;
         setSummaryModalDocId(null);
         setIsSummarizing(false);
+        setSummaryProgress(null);
         setSummaryError(null);
       }
 
       if (next.length === 0) {
         setHasSearched(false);
         setSubmittedQuery('');
+        setAnswer('');
         setTruncatedInfo(null);
         setActiveMatchId(null);
         setViewerPage(1);
@@ -660,15 +671,11 @@ export default function App() {
   const handleExportCsv = useCallback(() => {
     if (visibleMatches.length === 0) return;
     const csv = `\uFEFF${matchesToCsv(visibleMatches, submittedQuery || query)}`;
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `foliolens-matches-${new Date().toISOString().slice(0, 10)}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    triggerTextDownload(
+      csv,
+      `foliolens-matches-${new Date().toISOString().slice(0, 10)}.csv`,
+      'text/csv;charset=utf-8;'
+    );
   }, [visibleMatches, submittedQuery, query]);
 
   const handleSortModeChange = useCallback((mode: SortMode) => {
@@ -943,8 +950,19 @@ export default function App() {
   );
 
   const handleOpenBookmark = useCallback((bookmark: BookmarkedPassage) => {
-    setActiveDocId(bookmark.match.fileId);
-    setViewerPage(bookmark.match.pageNumber);
+    const liveRecords = recordsRef.current;
+    const target =
+      liveRecords.find((r) => r.meta.id === bookmark.match.fileId) ??
+      liveRecords.find((r) => r.meta.name === bookmark.match.fileName);
+    if (!target) {
+      setUploadError(
+        `"${bookmark.match.fileName}" is no longer loaded. Upload it again to open page ${bookmark.match.pageNumber}.`
+      );
+      setSidebarOpen(false);
+      return;
+    }
+    setActiveDocId(target.meta.id);
+    setViewerPage(Math.max(1, Math.min(target.meta.pageCount, bookmark.match.pageNumber)));
     setViewerExactPhrase(bookmark.match.matchedPhrase || undefined);
     setViewerHighlightQuery(bookmark.match.matchedPhrase || bookmark.query);
     setActiveTab('viewer');
@@ -1041,85 +1059,52 @@ export default function App() {
       )}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {activeTab !== 'compare' && (
-          <Sidebar
-            documents={documents}
-            selectedDocIds={selectedDocIds}
-            activeDocId={activeDocId}
-            recentSearches={recentSearches}
-            bookmarks={bookmarks}
-            isLoadingFiles={isLoadingFiles}
-            ocrDocId={ocrDocId}
-            ocrStatusText={ocrStatusText}
-            mobileOpen={sidebarOpen}
-            onCloseMobile={() => setSidebarOpen(false)}
-            onUploadClick={handleUploadClick}
-            onLoadSamples={handleLoadSamples}
-            onSelectDocument={(docId) => {
+        <Sidebar
+          documents={documents}
+          selectedDocIds={selectedDocIds}
+          activeDocId={activeDocId}
+          recentSearches={recentSearches}
+          bookmarks={bookmarks}
+          isLoadingFiles={isLoadingFiles}
+          ocrDocId={ocrDocId}
+          ocrStatusText={ocrStatusText}
+          mobileOpen={sidebarOpen}
+          hideDesktopRail={activeTab === 'compare'}
+          onCloseMobile={() => setSidebarOpen(false)}
+          onUploadClick={handleUploadClick}
+          onLoadSamples={handleLoadSamples}
+          onSelectDocument={(docId) => {
+            if (activeTab === 'compare') {
+              setCompareLeftDocId(docId);
+              setCompareLeftPage(1);
+              setCompareLeftExactPhrase(undefined);
+            } else {
               setActiveDocId(docId);
               setViewerPage(1);
-              setSidebarOpen(false);
               if (window.innerWidth < 1024) {
                 setActiveTab('viewer');
               }
-            }}
-            onToggleSearchDoc={handleToggleSearchDoc}
-            onSelectAllSearchDocs={handleSelectAllSearchDocs}
-            onSummarizeDocument={(docId) => handleOpenSummary(docId, false)}
-            onRunOcrDocument={handleRunOcrDocument}
-            summarizingDocId={isSummarizing ? summaryModalDocId : null}
-            summarizedDocIds={summarizedDocIds}
-            onRemoveDocument={handleRemoveDocument}
-            onReuseSearch={handleReuseSearch}
-            onRemoveSearch={(id) =>
-              setRecentSearches((prev) => prev.filter((item) => item.id !== id))
             }
-            onClearHistory={() => setRecentSearches([])}
-            onOpenBookmark={handleOpenBookmark}
-            onRemoveBookmark={handleRemoveBookmark}
-            onClearBookmarks={handleClearBookmarks}
-            onExportBookmarksMarkdown={handleExportBookmarksMarkdown}
-            onPrintBookmarks={handlePrintBookmarks}
-          />
-        )}
-        {activeTab === 'compare' && sidebarOpen && (
-          <Sidebar
-            documents={documents}
-            selectedDocIds={selectedDocIds}
-            activeDocId={activeDocId}
-            recentSearches={recentSearches}
-            bookmarks={bookmarks}
-            isLoadingFiles={isLoadingFiles}
-            ocrDocId={ocrDocId}
-            ocrStatusText={ocrStatusText}
-            mobileOpen={sidebarOpen}
-            onCloseMobile={() => setSidebarOpen(false)}
-            onUploadClick={handleUploadClick}
-            onLoadSamples={handleLoadSamples}
-            onSelectDocument={(docId) => {
-              setCompareLeftDocId(docId);
-              setCompareLeftPage(1);
-              setSidebarOpen(false);
-            }}
-            onToggleSearchDoc={handleToggleSearchDoc}
-            onSelectAllSearchDocs={handleSelectAllSearchDocs}
-            onSummarizeDocument={(docId) => handleOpenSummary(docId, false)}
-            onRunOcrDocument={handleRunOcrDocument}
-            summarizingDocId={isSummarizing ? summaryModalDocId : null}
-            summarizedDocIds={summarizedDocIds}
-            onRemoveDocument={handleRemoveDocument}
-            onReuseSearch={handleReuseSearch}
-            onRemoveSearch={(id) =>
-              setRecentSearches((prev) => prev.filter((item) => item.id !== id))
-            }
-            onClearHistory={() => setRecentSearches([])}
-            onOpenBookmark={handleOpenBookmark}
-            onRemoveBookmark={handleRemoveBookmark}
-            onClearBookmarks={handleClearBookmarks}
-            onExportBookmarksMarkdown={handleExportBookmarksMarkdown}
-            onPrintBookmarks={handlePrintBookmarks}
-          />
-        )}
+            setSidebarOpen(false);
+          }}
+          onToggleSearchDoc={handleToggleSearchDoc}
+          onSelectAllSearchDocs={handleSelectAllSearchDocs}
+          onSummarizeDocument={(docId) => handleOpenSummary(docId, false)}
+          onRunOcrDocument={handleRunOcrDocument}
+          summarizingDocId={isSummarizing ? summaryModalDocId : null}
+          summarizedDocIds={summarizedDocIds}
+          onRemoveDocument={handleRemoveDocument}
+          onReuseSearch={handleReuseSearch}
+          onRemoveSearch={(id) =>
+            setRecentSearches((prev) => prev.filter((item) => item.id !== id))
+          }
+          onClearHistory={() => setRecentSearches([])}
+          onOpenBookmark={handleOpenBookmark}
+          onRemoveBookmark={handleRemoveBookmark}
+          onClearBookmarks={handleClearBookmarks}
+          onExportBookmarksMarkdown={handleExportBookmarksMarkdown}
+          onPrintBookmarks={handlePrintBookmarks}
+        />
 
         {/* Main workspace area */}
         <main className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
@@ -1196,6 +1181,9 @@ export default function App() {
               submittedQuery={submittedQuery}
               allMatches={allMatches}
               isSearching={isSearching}
+              searchProgress={searchProgress}
+              searchError={searchError}
+              showMissingKeyNotice={showPersistentMissingNotice}
               hasSearched={hasSearched}
               suggestedQuestions={hasSampleDocs ? SUGGESTED_QUESTIONS : []}
               onLeftDocChange={(docId, page) => {
@@ -1224,6 +1212,9 @@ export default function App() {
               onOpenMatchInSide={handleOpenMatchInCompare}
               onSearchQueryChange={setQuery}
               onRunSearch={handleSearch}
+              onCancelSearch={cancelSearch}
+              onDismissSearchError={() => setSearchError(null)}
+              onDismissMissingNotice={() => setDismissedMissingNotice(true)}
               onSummarizeDocument={(docId) => handleOpenSummary(docId, false)}
               onUploadClick={handleUploadClick}
               onLoadSamples={handleLoadSamples}
@@ -1267,7 +1258,7 @@ export default function App() {
                   hasDocuments={hasDocuments}
                   selectedCount={selectedDocIds.size}
                   totalDocuments={documents.length}
-                  totalPages={totalPages}
+                  totalPages={selectedTotalPages}
                   suggestedQuestions={hasSampleDocs ? SUGGESTED_QUESTIONS : []}
                   onQueryChange={setQuery}
                   onSubmit={handleSearch}

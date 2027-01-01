@@ -9,7 +9,8 @@
     "start": "node server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "tsx --test src/utils/searchUtils.test.ts src/utils/summaryUtils.test.ts src/utils/compareUtils.test.ts src/utils/exportUtils.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

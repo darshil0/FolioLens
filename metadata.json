@@ -1,6 +1,6 @@
 {
   "name": "FolioLens",
-  "description": "Upload one or more PDF files, ask plain-English questions to surface relevant passages with page numbers and explanations, jump directly to highlighted pages in the built-in PDF viewer, and export matches to CSV.",
+  "description": "Upload PDF files, ask plain-English questions for cited answers and ranked passages, compare two PDFs side by side, generate executive summaries, run OCR on scanned pages, save bookmarks, and export CSV, Markdown, or PDF.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

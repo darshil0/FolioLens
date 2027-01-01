@@ -2,7 +2,6 @@ import 'dotenv/config';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import {
   remapAnswerCitations,
@@ -14,9 +13,6 @@ import {
   validateDocumentSummaryPayload,
 } from './src/utils/summaryUtils.ts';
 import type { SearchApiRequest, SummarizeApiRequest } from './src/types.ts';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const MODEL_NAME = 'gemini-helium';
@@ -50,8 +46,13 @@ function extractErrorDetails(err: unknown): { status: number; message: string; r
       ? Number((err as { status: unknown }).status)
       : 500;
 
-  if (lower.includes('api_key_invalid') || lower.includes('api key not valid')) {
-    return { status: 400, message: 'API_KEY_INVALID', raw };
+  if (
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('unauthenticated') ||
+    numericStatus === 401
+  ) {
+    return { status: 401, message: 'API_KEY_INVALID', raw };
   }
   if (lower.includes('permission_denied') || numericStatus === 403) {
     return { status: 403, message: 'PERMISSION_DENIED', raw };
@@ -227,7 +228,7 @@ async function startServer() {
       const e = err as { type?: string; status?: number };
       if (e.type === 'entity.too.large' || e.status === 413) {
         res.status(413).json({
-          code: 'INVALID_REQUEST',
+          code: 'PAYLOAD_TOO_LARGE',
           error: 'The uploaded PDF text is too large to send in one search request. Try searching fewer documents.',
         });
         return;
@@ -305,6 +306,7 @@ async function startServer() {
         return {
           id: sanitizePromptAttr(doc.id.slice(0, 120)),
           name: sanitizePromptAttr(doc.name.slice(0, 200)),
+          displayName: doc.name.slice(0, 200),
           pageCount: Math.max(
             1,
             Math.min(MAX_PAGES_PER_DOC, Math.round(Number(doc.pageCount) || cleanPages.length || 1))
@@ -374,17 +376,20 @@ async function startServer() {
         name: d.name,
         pageCount: d.pageCount,
       }));
+      const displayNameById = new Map(sanitizedDocs.map((d) => [d.id, d.displayName]));
 
       // Track original 1-based index per validated match so citations stay exact after sorting
       const taggedMatches: Array<{ origIndex: number; match: ReturnType<typeof validateSearchResponsePayload>[number] }> = [];
       rawMatches.forEach((item, idx) => {
         const validated = validateSearchResponsePayload([item], allowedDocs);
         if (validated.length > 0) {
+          const match = validated[0];
           taggedMatches.push({
             origIndex: idx + 1,
             match: {
-              ...validated[0],
-              id: `${validated[0].fileId}-p${validated[0].pageNumber}-${idx}-${validated[0].relevanceScore}`,
+              ...match,
+              fileName: displayNameById.get(match.fileId) ?? match.fileName,
+              id: `${match.fileId}-p${match.pageNumber}-${idx}-${match.relevanceScore}`,
             },
           });
         }
@@ -521,7 +526,7 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV === 'production') {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = path.resolve(import.meta.dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       const indexFile = path.join(distDir, 'index.html');

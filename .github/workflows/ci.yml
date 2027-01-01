@@ -78,20 +78,27 @@ jobs:
           NODE_ENV: production
           GEMINI_API_KEY: ''
         run: |
-          npx tsx server.ts > server.log 2>&1 &
+          set -euo pipefail
+          npx --no-install tsx server.ts > server.log 2>&1 &
           SERVER_PID=$!
           trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
 
+          READY=0
           for i in $(seq 1 30); do
             if curl -fsS http://localhost:3100/api/health -o health.json; then
+              READY=1
               break
             fi
             sleep 1
           done
 
+          if [ "$READY" -ne 1 ]; then
+            echo "Server failed to become healthy within 30s"
+            exit 1
+          fi
+
           cat health.json
-          grep -q '"geminiConfigured":false' health.json \
-            || grep -q '"geminiConfigured": false' health.json
+          grep -qE '"geminiConfigured"\s*:\s*false' health.json
 
           STATUS=$(curl -s -o /dev/null -w '%{http_code}' \
             -X POST http://localhost:3100/api/search \

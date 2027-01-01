@@ -5,7 +5,9 @@ import {
   isSearchSuccess,
   isSummarizeSuccess,
   type ApiHealthResponse,
+  type BookmarkedPassage,
   type DocumentSummary,
+  type ProgressState,
   type SearchApiRequest,
   type SearchHistoryEntry,
   type SearchMatch,
@@ -21,15 +23,38 @@ import {
   sortMatches,
 } from './utils/searchUtils';
 import type { LoadedPdfRecord } from './utils/pdfService';
-import { loadAndIndexPdf } from './utils/pdfService';
+import {
+  loadAndIndexPdf,
+  loadPdfFromArrayBuffer,
+  runOcrOnPdfRecord,
+} from './utils/pdfService';
+import {
+  clearStoredBookmarks,
+  deleteStoredBookmark,
+  deleteStoredDocument,
+  loadAllStoredBookmarks,
+  loadAllStoredDocuments,
+  loadAllStoredSummaries,
+  saveStoredBookmark,
+  saveStoredDocument,
+  saveStoredSummary,
+  updateStoredDocumentMeta,
+} from './utils/storage';
+import {
+  buildBookmarksPrintHtml,
+  formatBookmarksAsMarkdown,
+  openPrintReport,
+  triggerTextDownload,
+} from './utils/exportUtils';
 import { createSamplePdfFiles } from './utils/samplePdfs';
 import { Header, type WorkspaceTab } from './components/Header';
 import { Sidebar } from './components/Sidebar';
 import { SearchComposer } from './components/SearchComposer';
-import { ResultsList } from './components/ResultsList';
+import { getBookmarkKey, ResultsList } from './components/ResultsList';
 import { PdfViewer } from './components/PdfViewer';
 import { ApiKeyNotice } from './components/ApiKeyNotice';
 import { SummaryModal } from './components/SummaryModal';
+import { CompareView, type CompareMode } from './components/CompareView';
 
 const HISTORY_STORAGE_KEY = 'foliolens_recent_searches_v1';
 
@@ -84,13 +109,20 @@ export default function App() {
 
   const [query, setQuery] = useState('');
   const [submittedQuery, setSubmittedQuery] = useState('');
+  const [answer, setAnswer] = useState('');
   const [allMatches, setAllMatches] = useState<SearchMatch[]>([]);
   const [isSearching, setIsSearching] = useState(false);
+  const [searchProgress, setSearchProgress] = useState<ProgressState | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
   const [truncatedInfo, setTruncatedInfo] = useState<{
     pagesAnalyzed: number;
     totalPages: number;
   } | null>(null);
+
+  const [selectedDocIds, setSelectedDocIds] = useState<Set<string>>(() => new Set());
+  const [bookmarks, setBookmarks] = useState<BookmarkedPassage[]>([]);
+  const [ocrDocId, setOcrDocId] = useState<string | null>(null);
+  const [ocrStatusText, setOcrStatusText] = useState<string | null>(null);
 
   const [sortMode, setSortMode] = useState<SortMode>('relevance');
   const [sortDirection, setSortDirection] = useState<SortDirection>('desc');
@@ -107,9 +139,19 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('search');
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
+  const [compareLeftDocId, setCompareLeftDocId] = useState<string | null>(null);
+  const [compareRightDocId, setCompareRightDocId] = useState<string | null>(null);
+  const [compareLeftPage, setCompareLeftPage] = useState<number>(1);
+  const [compareRightPage, setCompareRightPage] = useState<number>(1);
+  const [compareHighlight, setCompareHighlight] = useState<string>('');
+  const [compareLeftExactPhrase, setCompareLeftExactPhrase] = useState<string | undefined>(undefined);
+  const [compareRightExactPhrase, setCompareRightExactPhrase] = useState<string | undefined>(undefined);
+  const [compareMode, setCompareMode] = useState<CompareMode>('pdfs');
+
   const [summariesByDocId, setSummariesByDocId] = useState<Record<string, DocumentSummary>>({});
   const [summaryModalDocId, setSummaryModalDocId] = useState<string | null>(null);
   const [isSummarizing, setIsSummarizing] = useState(false);
+  const [summaryProgress, setSummaryProgress] = useState<ProgressState | null>(null);
   const [summaryError, setSummaryError] = useState<{
     variant: 'missing' | 'error';
     message: string;
@@ -138,6 +180,7 @@ export default function App() {
     searchAbortRef.current?.abort();
     searchSeqRef.current += 1;
     setIsSearching(false);
+    setSearchProgress(null);
   }, []);
 
   useEffect(() => {
@@ -171,6 +214,65 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  // Hydrate previously uploaded PDFs, summaries, and bookmarks from IndexedDB
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const [storedDocs, storedSummaries, storedBookmarks] = await Promise.all([
+        loadAllStoredDocuments(),
+        loadAllStoredSummaries(),
+        loadAllStoredBookmarks(),
+      ]);
+      if (!active) return;
+      if (Object.keys(storedSummaries).length > 0) {
+        setSummariesByDocId(storedSummaries);
+      }
+      if (storedBookmarks.length > 0) {
+        setBookmarks(storedBookmarks);
+      }
+      if (storedDocs.length > 0) {
+        const restored: LoadedPdfRecord[] = [];
+        for (const item of storedDocs) {
+          try {
+            const rec = await loadPdfFromArrayBuffer(item.rawBytes, {
+              id: item.meta.id,
+              name: item.meta.name,
+              sizeBytes: item.meta.sizeBytes,
+              addedAt: item.meta.addedAt,
+              ocrPagesOverride: item.meta.ocrCompleted ? item.meta.pages : undefined,
+              ocrCompleted: item.meta.ocrCompleted,
+            });
+            restored.push(rec);
+          } catch {
+            // Skip unreadable stored PDFs gracefully
+          }
+        }
+        if (!active) {
+          restored.forEach((r) => r.destroy().catch(() => {}));
+          return;
+        }
+        if (restored.length > 0) {
+          const existingIds = new Set(recordsRef.current.map((r) => r.meta.id));
+          const unique = restored.filter((r) => !existingIds.has(r.meta.id));
+          const allNext = commitRecords((prev) => [...prev, ...unique]);
+          setSelectedDocIds((prev) => {
+            const next = new Set(prev);
+            for (const r of unique) next.add(r.meta.id);
+            return next;
+          });
+          setActiveDocId((prev) => prev ?? allNext[0]?.meta.id ?? null);
+          setCompareLeftDocId((prev) => prev ?? allNext[0]?.meta.id ?? null);
+          setCompareRightDocId((prev) =>
+            prev ?? (allNext.length > 1 ? allNext[1].meta.id : allNext[0]?.meta.id ?? null)
+          );
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [commitRecords]);
 
   // Persist recent searches locally
   useEffect(() => {
@@ -236,8 +338,20 @@ export default function App() {
           }
         }
         if (loaded.length > 0) {
-          commitRecords((prev) => [...prev, ...loaded]);
+          const allNext = commitRecords((prev) => [...prev, ...loaded]);
+          for (const rec of loaded) {
+            void saveStoredDocument({ id: rec.meta.id, meta: rec.meta, rawBytes: rec.rawBytes });
+          }
+          setSelectedDocIds((prev) => {
+            const next = new Set(prev);
+            for (const rec of loaded) next.add(rec.meta.id);
+            return next;
+          });
           setActiveDocId((prev) => prev ?? loaded[0].meta.id);
+          setCompareLeftDocId((prev) => prev ?? allNext[0]?.meta.id ?? null);
+          setCompareRightDocId((prev) =>
+            prev ?? (allNext.length > 1 ? allNext[1].meta.id : allNext[0]?.meta.id ?? null)
+          );
         }
         if (errors.length > 0) {
           setUploadError(errors.join(' '));
@@ -271,8 +385,20 @@ export default function App() {
       }
 
       // Functional commit reads the latest records, so concurrent uploads are kept
-      commitRecords((prev) => [...prev, ...loaded]);
+      const allNext = commitRecords((prev) => [...prev, ...loaded]);
+      for (const rec of loaded) {
+        void saveStoredDocument({ id: rec.meta.id, meta: rec.meta, rawBytes: rec.rawBytes });
+      }
+      setSelectedDocIds((prev) => {
+        const next = new Set(prev);
+        for (const rec of loaded) next.add(rec.meta.id);
+        return next;
+      });
       setActiveDocId((prev) => prev ?? loaded[0]?.meta.id ?? null);
+      setCompareLeftDocId((prev) => prev ?? allNext[0]?.meta.id ?? null);
+      setCompareRightDocId((prev) =>
+        prev ?? (allNext.length > 1 ? allNext[1].meta.id : allNext[0]?.meta.id ?? null)
+      );
       setSidebarOpen(false);
     } catch {
       setUploadError('Could not generate the sample PDF documents.');
@@ -290,8 +416,25 @@ export default function App() {
       if (target) {
         target.destroy().catch(() => {});
       }
+      void deleteStoredDocument(docId);
+      setSelectedDocIds((prev) => {
+        if (!prev.has(docId)) return prev;
+        const copy = new Set(prev);
+        copy.delete(docId);
+        return copy;
+      });
 
       setActiveDocId((curr) => (curr === docId ? next[0]?.meta.id ?? null : curr));
+      setCompareLeftDocId((curr) => (curr === docId ? next[0]?.meta.id ?? null : curr));
+      setCompareRightDocId((curr) =>
+        curr === docId
+          ? next.length > 1
+            ? next[1].meta.id
+            : next[0]?.meta.id ?? null
+          : curr
+      );
+      if (compareLeftDocId === docId) setCompareLeftPage(1);
+      if (compareRightDocId === docId) setCompareRightPage(1);
       setAllMatches((prev) => prev.filter((m) => m.fileId !== docId));
       setActiveMatchId((curr) =>
         curr && allMatches.find((m) => m.id === curr)?.fileId === docId ? null : curr
@@ -326,14 +469,18 @@ export default function App() {
         setViewerExactPhrase(undefined);
       }
     },
-    [activeDocId, summaryModalDocId, allMatches, cancelSearch, commitRecords]
+    [activeDocId, compareLeftDocId, compareRightDocId, summaryModalDocId, allMatches, cancelSearch, commitRecords]
   );
 
   const handleSearch = useCallback(
     async (overrideQuery?: unknown) => {
       const q = (typeof overrideQuery === 'string' ? overrideQuery : query).trim();
       const liveRecords = recordsRef.current;
-      if (!q || liveRecords.length === 0) return;
+      const scopedRecords =
+        selectedDocIds.size > 0
+          ? liveRecords.filter((r) => selectedDocIds.has(r.meta.id))
+          : liveRecords;
+      if (!q || scopedRecords.length === 0) return;
 
       // Cancel any previous in-flight request so stale results cannot overwrite
       searchAbortRef.current?.abort();
@@ -343,7 +490,13 @@ export default function App() {
       searchSeqRef.current = reqSeq;
 
       setSearchError(null);
+      setAnswer('');
       setIsSearching(true);
+      setSearchProgress({
+        stage: `Analyzing ${scopedRecords.length} ${scopedRecords.length === 1 ? 'document' : 'documents'}…`,
+        detail: 'Ranking passages and synthesizing a direct answer.',
+        startedAt: Date.now(),
+      });
       setHasSearched(true);
       setSubmittedQuery(q);
       setTruncatedInfo(null);
@@ -352,7 +505,7 @@ export default function App() {
       try {
         const body: SearchApiRequest = {
           query: q,
-          documents: liveRecords.map((r) => ({
+          documents: scopedRecords.map((r) => ({
             id: r.meta.id,
             name: r.meta.name,
             pageCount: r.meta.pageCount,
@@ -401,6 +554,7 @@ export default function App() {
         const success = payload;
         setGeminiConfigured(true);
         setAllMatches(success.matches);
+        setAnswer(typeof success.answer === 'string' ? success.answer : '');
         if (success.truncated) {
           setTruncatedInfo({
             pagesAnalyzed: success.pagesAnalyzed,
@@ -412,13 +566,14 @@ export default function App() {
           id: makeId('srch'),
           query: q,
           timestamp: Date.now(),
-          docNames: liveRecords.map((r) => r.meta.name),
+          docNames: scopedRecords.map((r) => r.meta.name),
           matchCount: success.matches.length,
           topScore:
             success.matches.length > 0
               ? Math.max(...success.matches.map((m) => m.relevanceScore))
               : null,
           matches: success.matches,
+          answer: typeof success.answer === 'string' ? success.answer : undefined,
         };
         setRecentSearches((prev) => addRecentSearch(prev, historyEntry));
 
@@ -440,10 +595,11 @@ export default function App() {
       } finally {
         if (reqSeq === searchSeqRef.current) {
           setIsSearching(false);
+          setSearchProgress(null);
         }
       }
     },
-    [query]
+    [query, selectedDocIds]
   );
 
   const handleOpenMatch = useCallback(
@@ -463,6 +619,7 @@ export default function App() {
       cancelSearch();
       setQuery(entry.query);
       setSubmittedQuery(entry.query);
+      setAnswer(entry.answer ?? '');
       setSidebarOpen(false);
       setActiveTab('search');
       setMinScore(0);
@@ -564,6 +721,39 @@ export default function App() {
     setViewerPage(page);
   }, []);
 
+  const handleCompareSwap = useCallback(() => {
+    setCompareLeftDocId(compareRightDocId);
+    setCompareRightDocId(compareLeftDocId);
+    setCompareLeftPage(compareRightPage);
+    setCompareRightPage(compareLeftPage);
+    setCompareLeftExactPhrase(compareRightExactPhrase);
+    setCompareRightExactPhrase(compareLeftExactPhrase);
+  }, [
+    compareLeftDocId,
+    compareRightDocId,
+    compareLeftPage,
+    compareRightPage,
+    compareLeftExactPhrase,
+    compareRightExactPhrase,
+  ]);
+
+  const handleOpenMatchInCompare = useCallback(
+    (side: 'left' | 'right', match: SearchMatch) => {
+      if (side === 'left') {
+        setCompareLeftDocId(match.fileId);
+        setCompareLeftPage(match.pageNumber);
+        setCompareLeftExactPhrase(match.matchedPhrase || undefined);
+      } else {
+        setCompareRightDocId(match.fileId);
+        setCompareRightPage(match.pageNumber);
+        setCompareRightExactPhrase(match.matchedPhrase || undefined);
+      }
+      setCompareHighlight(match.matchedPhrase || submittedQuery || query);
+      setCompareMode('pdfs');
+    },
+    [submittedQuery, query]
+  );
+
   const handleOpenSummary = useCallback(async (docId: string, forceRegenerate = false) => {
     const target = recordsRef.current.find((r) => r.meta.id === docId);
     if (!target) return;
@@ -586,6 +776,11 @@ export default function App() {
     summarySeqRef.current = reqSeq;
 
     setIsSummarizing(true);
+    setSummaryProgress({
+      stage: `Summarizing ${target.meta.name}…`,
+      detail: `Reviewing ${target.meta.pageCount} ${target.meta.pageCount === 1 ? 'page' : 'pages'}.`,
+      startedAt: Date.now(),
+    });
 
     try {
       const body: SummarizeApiRequest = {
@@ -635,6 +830,7 @@ export default function App() {
       const summary = payload.summary;
       setGeminiConfigured(true);
       setSummariesByDocId((prev) => ({ ...prev, [docId]: summary }));
+      void saveStoredSummary(summary);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (reqSeq !== summarySeqRef.current) return;
@@ -645,6 +841,7 @@ export default function App() {
     } finally {
       if (reqSeq === summarySeqRef.current) {
         setIsSummarizing(false);
+        setSummaryProgress(null);
       }
     }
   }, []);
@@ -653,6 +850,7 @@ export default function App() {
     summaryAbortRef.current?.abort();
     summarySeqRef.current += 1;
     setIsSummarizing(false);
+    setSummaryProgress(null);
     setSummaryError(null);
     setSummaryModalDocId(null);
   }, []);
@@ -664,6 +862,118 @@ export default function App() {
     setSummaryModalDocId(null);
     setSummaryError(null);
   }, []);
+
+  const handleToggleSearchDoc = useCallback((docId: string) => {
+    setSelectedDocIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(docId)) next.delete(docId);
+      else next.add(docId);
+      return next;
+    });
+  }, []);
+
+  const handleSelectAllSearchDocs = useCallback(() => {
+    setSelectedDocIds((prev) => {
+      const allIds = recordsRef.current.map((r) => r.meta.id);
+      if (prev.size === allIds.length) return new Set();
+      return new Set(allIds);
+    });
+  }, []);
+
+  const handleRunOcrDocument = useCallback(
+    async (docId: string) => {
+      if (ocrDocId) return;
+      const target = recordsRef.current.find((r) => r.meta.id === docId);
+      if (!target) return;
+
+      setOcrDocId(docId);
+      setOcrStatusText('Starting text recognition…');
+      setUploadError(null);
+      try {
+        const { updatedMeta, updatedGeometry } = await runOcrOnPdfRecord(target, {
+          onProgress: (p) => setOcrStatusText(p.status),
+        });
+        commitRecords((prev) =>
+          prev.map((rec) =>
+            rec.meta.id === docId
+              ? { ...rec, meta: updatedMeta, geometryCache: updatedGeometry }
+              : rec
+          )
+        );
+        void updateStoredDocumentMeta(updatedMeta);
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          setUploadError(
+            err instanceof Error ? err.message : 'Text recognition failed for this document.'
+          );
+        }
+      } finally {
+        setOcrDocId(null);
+        setOcrStatusText(null);
+      }
+    },
+    [ocrDocId, commitRecords]
+  );
+
+  const bookmarkedMatchKeys = useMemo(
+    () => new Set(bookmarks.map((b) => getBookmarkKey(b.match))),
+    [bookmarks]
+  );
+
+  const handleToggleBookmark = useCallback(
+    (match: SearchMatch) => {
+      const key = getBookmarkKey(match);
+      setBookmarks((prev) => {
+        const existing = prev.find((b) => getBookmarkKey(b.match) === key);
+        if (existing) {
+          void deleteStoredBookmark(existing.id);
+          return prev.filter((b) => b.id !== existing.id);
+        }
+        const created: BookmarkedPassage = {
+          id: makeId('bm'),
+          query: submittedQuery || query,
+          savedAt: Date.now(),
+          match,
+        };
+        void saveStoredBookmark(created);
+        return [created, ...prev];
+      });
+    },
+    [submittedQuery, query]
+  );
+
+  const handleOpenBookmark = useCallback((bookmark: BookmarkedPassage) => {
+    setActiveDocId(bookmark.match.fileId);
+    setViewerPage(bookmark.match.pageNumber);
+    setViewerExactPhrase(bookmark.match.matchedPhrase || undefined);
+    setViewerHighlightQuery(bookmark.match.matchedPhrase || bookmark.query);
+    setActiveTab('viewer');
+    setSidebarOpen(false);
+  }, []);
+
+  const handleRemoveBookmark = useCallback((id: string) => {
+    void deleteStoredBookmark(id);
+    setBookmarks((prev) => prev.filter((b) => b.id !== id));
+  }, []);
+
+  const handleClearBookmarks = useCallback(() => {
+    void clearStoredBookmarks();
+    setBookmarks([]);
+  }, []);
+
+  const handleExportBookmarksMarkdown = useCallback(() => {
+    if (bookmarks.length === 0) return;
+    const md = formatBookmarksAsMarkdown(bookmarks);
+    triggerTextDownload(
+      md,
+      `foliolens-saved-passages-${new Date().toISOString().slice(0, 10)}.md`
+    );
+  }, [bookmarks]);
+
+  const handlePrintBookmarks = useCallback(() => {
+    if (bookmarks.length === 0) return;
+    openPrintReport('FolioLens Saved Passages', buildBookmarksPrintHtml(bookmarks));
+  }, [bookmarks]);
 
   const summarizedDocIds = useMemo(
     () => new Set(Object.keys(summariesByDocId)),
@@ -731,33 +1041,85 @@ export default function App() {
       )}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <Sidebar
-          documents={documents}
-          activeDocId={activeDocId}
-          recentSearches={recentSearches}
-          isLoadingFiles={isLoadingFiles}
-          mobileOpen={sidebarOpen}
-          onCloseMobile={() => setSidebarOpen(false)}
-          onUploadClick={handleUploadClick}
-          onLoadSamples={handleLoadSamples}
-          onSelectDocument={(docId) => {
-            setActiveDocId(docId);
-            setViewerPage(1);
-            setSidebarOpen(false);
-            if (window.innerWidth < 1024) {
-              setActiveTab('viewer');
+        {activeTab !== 'compare' && (
+          <Sidebar
+            documents={documents}
+            selectedDocIds={selectedDocIds}
+            activeDocId={activeDocId}
+            recentSearches={recentSearches}
+            bookmarks={bookmarks}
+            isLoadingFiles={isLoadingFiles}
+            ocrDocId={ocrDocId}
+            ocrStatusText={ocrStatusText}
+            mobileOpen={sidebarOpen}
+            onCloseMobile={() => setSidebarOpen(false)}
+            onUploadClick={handleUploadClick}
+            onLoadSamples={handleLoadSamples}
+            onSelectDocument={(docId) => {
+              setActiveDocId(docId);
+              setViewerPage(1);
+              setSidebarOpen(false);
+              if (window.innerWidth < 1024) {
+                setActiveTab('viewer');
+              }
+            }}
+            onToggleSearchDoc={handleToggleSearchDoc}
+            onSelectAllSearchDocs={handleSelectAllSearchDocs}
+            onSummarizeDocument={(docId) => handleOpenSummary(docId, false)}
+            onRunOcrDocument={handleRunOcrDocument}
+            summarizingDocId={isSummarizing ? summaryModalDocId : null}
+            summarizedDocIds={summarizedDocIds}
+            onRemoveDocument={handleRemoveDocument}
+            onReuseSearch={handleReuseSearch}
+            onRemoveSearch={(id) =>
+              setRecentSearches((prev) => prev.filter((item) => item.id !== id))
             }
-          }}
-          onSummarizeDocument={(docId) => handleOpenSummary(docId, false)}
-          summarizingDocId={isSummarizing ? summaryModalDocId : null}
-          summarizedDocIds={summarizedDocIds}
-          onRemoveDocument={handleRemoveDocument}
-          onReuseSearch={handleReuseSearch}
-          onRemoveSearch={(id) =>
-            setRecentSearches((prev) => prev.filter((item) => item.id !== id))
-          }
-          onClearHistory={() => setRecentSearches([])}
-        />
+            onClearHistory={() => setRecentSearches([])}
+            onOpenBookmark={handleOpenBookmark}
+            onRemoveBookmark={handleRemoveBookmark}
+            onClearBookmarks={handleClearBookmarks}
+            onExportBookmarksMarkdown={handleExportBookmarksMarkdown}
+            onPrintBookmarks={handlePrintBookmarks}
+          />
+        )}
+        {activeTab === 'compare' && sidebarOpen && (
+          <Sidebar
+            documents={documents}
+            selectedDocIds={selectedDocIds}
+            activeDocId={activeDocId}
+            recentSearches={recentSearches}
+            bookmarks={bookmarks}
+            isLoadingFiles={isLoadingFiles}
+            ocrDocId={ocrDocId}
+            ocrStatusText={ocrStatusText}
+            mobileOpen={sidebarOpen}
+            onCloseMobile={() => setSidebarOpen(false)}
+            onUploadClick={handleUploadClick}
+            onLoadSamples={handleLoadSamples}
+            onSelectDocument={(docId) => {
+              setCompareLeftDocId(docId);
+              setCompareLeftPage(1);
+              setSidebarOpen(false);
+            }}
+            onToggleSearchDoc={handleToggleSearchDoc}
+            onSelectAllSearchDocs={handleSelectAllSearchDocs}
+            onSummarizeDocument={(docId) => handleOpenSummary(docId, false)}
+            onRunOcrDocument={handleRunOcrDocument}
+            summarizingDocId={isSummarizing ? summaryModalDocId : null}
+            summarizedDocIds={summarizedDocIds}
+            onRemoveDocument={handleRemoveDocument}
+            onReuseSearch={handleReuseSearch}
+            onRemoveSearch={(id) =>
+              setRecentSearches((prev) => prev.filter((item) => item.id !== id))
+            }
+            onClearHistory={() => setRecentSearches([])}
+            onOpenBookmark={handleOpenBookmark}
+            onRemoveBookmark={handleRemoveBookmark}
+            onClearBookmarks={handleClearBookmarks}
+            onExportBookmarksMarkdown={handleExportBookmarksMarkdown}
+            onPrintBookmarks={handlePrintBookmarks}
+          />
+        )}
 
         {/* Main workspace area */}
         <main className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
@@ -819,6 +1181,53 @@ export default function App() {
                 </div>
               </div>
             </div>
+          ) : activeTab === 'compare' ? (
+            <CompareView
+              records={records}
+              leftDocId={compareLeftDocId}
+              rightDocId={compareRightDocId}
+              leftPage={compareLeftPage}
+              rightPage={compareRightPage}
+              sharedHighlight={compareHighlight}
+              leftExactPhrase={compareLeftExactPhrase}
+              rightExactPhrase={compareRightExactPhrase}
+              compareMode={compareMode}
+              searchQuery={query}
+              submittedQuery={submittedQuery}
+              allMatches={allMatches}
+              isSearching={isSearching}
+              hasSearched={hasSearched}
+              suggestedQuestions={hasSampleDocs ? SUGGESTED_QUESTIONS : []}
+              onLeftDocChange={(docId, page) => {
+                setCompareLeftDocId(docId);
+                setCompareLeftPage(page);
+                setCompareLeftExactPhrase(undefined);
+              }}
+              onRightDocChange={(docId, page) => {
+                setCompareRightDocId(docId);
+                setCompareRightPage(page);
+                setCompareRightExactPhrase(undefined);
+              }}
+              onLeftPageChange={setCompareLeftPage}
+              onRightPageChange={setCompareRightPage}
+              onSharedHighlightChange={(val) => {
+                setCompareHighlight(val);
+                setCompareLeftExactPhrase(undefined);
+                setCompareRightExactPhrase(undefined);
+              }}
+              onClearExactPhrase={(side) => {
+                if (side === 'left') setCompareLeftExactPhrase(undefined);
+                else setCompareRightExactPhrase(undefined);
+              }}
+              onSwap={handleCompareSwap}
+              onCompareModeChange={setCompareMode}
+              onOpenMatchInSide={handleOpenMatchInCompare}
+              onSearchQueryChange={setQuery}
+              onRunSearch={handleSearch}
+              onSummarizeDocument={(docId) => handleOpenSummary(docId, false)}
+              onUploadClick={handleUploadClick}
+              onLoadSamples={handleLoadSamples}
+            />
           ) : (
             <>
               {/* Left pane: Search composer + Results list */}
@@ -856,7 +1265,8 @@ export default function App() {
                   query={query}
                   isSearching={isSearching}
                   hasDocuments={hasDocuments}
-                  documentCount={documents.length}
+                  selectedCount={selectedDocIds.size}
+                  totalDocuments={documents.length}
                   totalPages={totalPages}
                   suggestedQuestions={hasSampleDocs ? SUGGESTED_QUESTIONS : []}
                   onQueryChange={setQuery}
@@ -865,16 +1275,19 @@ export default function App() {
 
                 <ResultsList
                   query={submittedQuery || query}
+                  answer={answer}
                   allMatches={allMatches}
                   visibleMatches={visibleMatches}
                   documents={documents}
                   activeMatchId={activeMatchId}
+                  bookmarkedMatchKeys={bookmarkedMatchKeys}
                   sortMode={sortMode}
                   sortDirection={sortDirection}
                   minScore={minScore}
                   fileFilter={fileFilter}
                   termFilter={termFilter}
                   isSearching={isSearching}
+                  searchProgress={searchProgress}
                   hasSearched={hasSearched}
                   truncatedInfo={truncatedInfo}
                   onSortModeChange={handleSortModeChange}
@@ -886,6 +1299,8 @@ export default function App() {
                   onTermFilterChange={setTermFilter}
                   onResetFilters={handleResetFilters}
                   onOpenMatch={handleOpenMatch}
+                  onToggleBookmark={handleToggleBookmark}
+                  onCancelSearch={cancelSearch}
                   onExportCsv={handleExportCsv}
                 />
               </div>
@@ -902,6 +1317,8 @@ export default function App() {
                   pageNumber={viewerPage}
                   highlightQuery={viewerHighlightQuery}
                   exactPhrase={viewerExactPhrase}
+                  isRunningOcr={ocrDocId === activeDocId && ocrDocId !== null}
+                  ocrStatusText={ocrDocId === activeDocId ? ocrStatusText : null}
                   onNavigate={handleViewerNavigate}
                   onPageChange={setViewerPage}
                   onHighlightQueryChange={(val) => {
@@ -909,6 +1326,7 @@ export default function App() {
                     setViewerExactPhrase(undefined);
                   }}
                   onSummarizeDocument={(docId) => handleOpenSummary(docId, false)}
+                  onRunOcrDocument={handleRunOcrDocument}
                   onCloseMobile={() => setActiveTab('search')}
                 />
               </div>
@@ -921,6 +1339,7 @@ export default function App() {
         document={summaryModalDoc}
         summary={summaryModalDoc ? summariesByDocId[summaryModalDoc.id] ?? null : null}
         isLoading={isSummarizing}
+        progress={summaryProgress}
         error={summaryError}
         onClose={handleCloseSummary}
         onRegenerate={(docId) => handleOpenSummary(docId, true)}

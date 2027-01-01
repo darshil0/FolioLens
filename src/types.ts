@@ -12,6 +12,8 @@ export interface PdfDocumentMeta {
   /** Epoch milliseconds. */
   addedAt: number;
   pages: PdfPageText[];
+  scannedPages?: number[];
+  ocrCompleted?: boolean;
 }
 
 export interface SearchMatch {
@@ -42,6 +44,22 @@ export interface SearchHistoryEntry {
   topScore: number | null;
   /** Persisted to localStorage; consider capping stored matches to limit quota use. */
   matches: SearchMatch[];
+  answer?: string;
+}
+
+export interface BookmarkedPassage {
+  id: string;
+  query: string;
+  savedAt: number;
+  match: SearchMatch;
+  note?: string;
+}
+
+export interface ProgressState {
+  stage: string;
+  detail?: string;
+  startedAt: number;
+  progressPct?: number | null;
 }
 
 export interface ApiHealthResponse {
@@ -64,6 +82,7 @@ export interface SearchApiRequest {
 
 export interface SearchApiSuccessResponse {
   query: string;
+  answer?: string;
   matches: SearchMatch[];
   pagesAnalyzed: number;
   totalPages: number;

@@ -34,6 +34,9 @@ interface PdfViewerProps {
   isRunningOcr?: boolean;
   ocrStatusText?: string | null;
   onCloseMobile?: () => void;
+  idPrefix?: string;
+  scopeToActiveDoc?: boolean;
+  viewerLabel?: string;
 }
 
 export function PdfViewer({
@@ -50,6 +53,9 @@ export function PdfViewer({
   isRunningOcr,
   ocrStatusText,
   onCloseMobile,
+  idPrefix = 'viewer',
+  scopeToActiveDoc = false,
+  viewerLabel = 'PDF viewer',
 }: PdfViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -102,11 +108,12 @@ export function PdfViewer({
     return () => observer.disconnect();
   }, []);
 
-  // Fast client-side find across all uploaded PDFs
+  // Fast client-side find across all uploaded PDFs (or scoped to this pane when comparing)
   const occurrences = useMemo(() => {
     if (!deferredHighlightQuery.trim()) return [];
-    return findAllViewerOccurrences(allDocMetas, deferredHighlightQuery);
-  }, [allDocMetas, deferredHighlightQuery]);
+    const targetMetas = scopeToActiveDoc && activeRecord ? [activeRecord.meta] : allDocMetas;
+    return findAllViewerOccurrences(targetMetas, deferredHighlightQuery);
+  }, [allDocMetas, activeRecord, scopeToActiveDoc, deferredHighlightQuery]);
 
   // Reset occurrence pointer when query changes
   useEffect(() => {
@@ -266,7 +273,8 @@ export function PdfViewer({
 
   return (
     <section
-      aria-label="PDF viewer"
+      aria-label={viewerLabel}
+      data-viewer-id={idPrefix}
       className="flex h-full min-h-0 flex-col border-l border-slate-200 bg-[#ECEFF3]"
     >
       {/* Viewer toolbar */}
@@ -283,11 +291,11 @@ export function PdfViewer({
                 <ChevronLeft className="h-4 w-4" aria-hidden="true" />
               </button>
             )}
-            <label htmlFor="viewer-doc-select" className="sr-only">
+            <label htmlFor={`${idPrefix}-doc-select`} className="sr-only">
               Active PDF document
             </label>
             <select
-              id="viewer-doc-select"
+              id={`${idPrefix}-doc-select`}
               value={activeRecord.meta.id}
               onChange={(e) => onNavigate(e.target.value, 1)}
               className="h-8 min-w-0 flex-1 truncate rounded-md border border-slate-300 bg-white px-2 text-xs font-medium text-slate-800 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/15"
@@ -325,11 +333,11 @@ export function PdfViewer({
               <ChevronLeft className="h-4 w-4" aria-hidden="true" />
             </button>
             <div className="flex items-center gap-1 px-1 text-xs font-mono tabular-nums text-slate-600">
-              <label htmlFor="viewer-page-input" className="sr-only">
+              <label htmlFor={`${idPrefix}-page-input`} className="sr-only">
                 Page number
               </label>
               <input
-                id="viewer-page-input"
+                id={`${idPrefix}-page-input`}
                 type="text"
                 inputMode="numeric"
                 value={pageInput}
@@ -363,11 +371,11 @@ export function PdfViewer({
               className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400"
               aria-hidden="true"
             />
-            <label htmlFor="viewer-find-input" className="sr-only">
+            <label htmlFor={`${idPrefix}-find-input`} className="sr-only">
               Find and highlight text in PDF
             </label>
             <input
-              id="viewer-find-input"
+              id={`${idPrefix}-find-input`}
               type="text"
               value={highlightQuery}
               onChange={(e) => onHighlightQueryChange(e.target.value)}

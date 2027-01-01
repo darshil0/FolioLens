@@ -8,6 +8,13 @@ import type {
   SortMode,
   TextSegment,
 } from '../types';
+import {
+  buildCanonicalIndexMap,
+  estimateTokenCount,
+  findVerbatimSpan,
+  normalizeCanonical,
+  verifyQuoteAgainstPages,
+} from './textIntegrity.ts';
 
 const STOP_WORDS = new Set([
   'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'can', 'could', 'did', 'do',
@@ -22,12 +29,12 @@ const STOP_WORDS = new Set([
 const WORD_CHAR_RE = /[\p{L}\p{N}]/u;
 
 export function normalizeForSearch(text: string): string {
-  return text.toLowerCase().replace(/\s+/g, ' ').trim();
+  return normalizeCanonical(text);
 }
 
 export function tokenizeQuery(query: string): string[] {
-  const cleaned = query
-    .toLowerCase()
+  const safeQuery = query.slice(0, 1000);
+  const cleaned = normalizeCanonical(safeQuery)
     .replace(/[^\p{L}\p{N}\s'-]+/gu, ' ')
     .split(/\s+/)
     .map((t) => t.replace(/^['-]+|['-]+$/g, ''))
@@ -43,44 +50,22 @@ export function tokenizeQuery(query: string): string[] {
       seen.add(token);
       unique.push(token);
     }
+    if (unique.length >= 32) break;
   }
   return unique.sort((a, b) => b.length - a.length);
 }
 
 /**
- * Builds a lowercased, single-space-collapsed view of `text` alongside index maps
- * back to the original string so phrases split across PDF line breaks still match
- * verbatim while highlighting the exact original character offsets.
+ * Builds a canonically normalized, single-space-collapsed view of `text`
+ * alongside index maps back to the original string so phrases split across PDF
+ * line breaks, hyphenation, ligatures, or smart quotes still match verbatim
+ * while highlighting the exact original character offsets.
  */
 export function buildNormalizedIndexMap(text: string): {
   normalized: string;
   toOriginal: number[];
 } {
-  const chars: string[] = [];
-  const toOriginal: number[] = [];
-  let lastWasSpace = true;
-
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (/\s/.test(ch)) {
-      if (!lastWasSpace) {
-        chars.push(' ');
-        toOriginal.push(i);
-        lastWasSpace = true;
-      }
-    } else {
-      chars.push(ch.toLowerCase());
-      toOriginal.push(i);
-      lastWasSpace = false;
-    }
-  }
-
-  if (chars.length > 0 && chars[chars.length - 1] === ' ') {
-    chars.pop();
-    toOriginal.pop();
-  }
-
-  return { normalized: chars.join(''), toOriginal };
+  return buildCanonicalIndexMap(text);
 }
 
 export function findFlexiblePhraseRanges(
@@ -256,8 +241,8 @@ export function filterMatches(
 
 export function sanitizeCsvCell(value: string | number): string {
   let str = String(value ?? '');
-  // Guard against CSV spreadsheet formula injection including leading whitespace
-  if (/^[ \t\r\n]*[=+\-@]/.test(str) || /^[\t\r]/.test(str)) {
+  // Guard against CSV spreadsheet formula injection including leading whitespace/control chars
+  if (/^[\s]*[=+\-@|]/.test(str) || /^[\t\r\v\f]/.test(str)) {
     str = `'${str}`;
   }
   if (/[",\n\r]/.test(str)) {
@@ -322,7 +307,7 @@ function isValidStoredMatch(raw: unknown): raw is SearchMatch {
     typeof r.fileId === 'string' &&
     typeof r.fileName === 'string' &&
     typeof r.pageNumber === 'number' &&
-    Number.isFinite(r.pageNumber) &&
+    Number.isInteger(r.pageNumber) &&
     r.pageNumber >= 1 &&
     typeof r.relevanceScore === 'number' &&
     Number.isFinite(r.relevanceScore) &&
@@ -352,12 +337,14 @@ export function parseRecentSearches(raw: string | null): SearchHistoryEntry[] {
           Array.isArray(item.matches)
       )
       .map((item) => {
-        const cleanMatches = (item.matches as unknown[]).filter(isValidStoredMatch);
+        const cleanMatches = (item.matches as unknown[]).filter(isValidStoredMatch).slice(0, 12);
         return {
           id: item.id as string,
           query: (item.query as string).trim().slice(0, 500),
           timestamp: item.timestamp as number,
-          docNames: (item.docNames as unknown[]).filter((n): n is string => typeof n === 'string'),
+          docNames: (item.docNames as unknown[])
+            .filter((n): n is string => typeof n === 'string')
+            .slice(0, 20),
           matchCount: cleanMatches.length,
           topScore:
             cleanMatches.length > 0
@@ -369,7 +356,7 @@ export function parseRecentSearches(raw: string | null): SearchHistoryEntry[] {
           matches: cleanMatches,
         };
       })
-      .slice(0, 15);
+      .slice(0, 12);
   } catch {
     return [];
   }
@@ -381,10 +368,15 @@ export function addRecentSearch(
   maxItems = 12
 ): SearchHistoryEntry[] {
   const normalizedQuery = entry.query.trim().toLowerCase();
+  const cappedEntry: SearchHistoryEntry = {
+    ...entry,
+    matches: entry.matches.slice(0, 12),
+    matchCount: Math.min(entry.matchCount, 12),
+  };
   const deduped = existing.filter(
     (item) => item.query.trim().toLowerCase() !== normalizedQuery
   );
-  return [entry, ...deduped].slice(0, Math.max(1, maxItems));
+  return [cappedEntry, ...deduped].slice(0, Math.max(1, maxItems));
 }
 
 export interface SelectedContextResult {
@@ -414,59 +406,142 @@ function countOccurrencesCapped(haystack: string, needle: string, cap = 6): numb
  * Selects pages to include in the Gemini prompt while respecting a safe character
  * budget. When all uploaded pages fit, every single page is included verbatim.
  * For very large document sets, pages are scored by query term overlap and the
- * highest-signal pages are prioritized while preserving original page numbers.
+ * highest-signal pages are prioritized. When a short or vague query has zero
+ * keyword overlap, pages are sampled evenly (keeping opening and closing pages)
+ * so the end of a document is never silently dropped.
  */
 export function selectRelevantPagesForContext(
   documents: Array<Pick<PdfDocumentMeta, 'id' | 'name' | 'pageCount' | 'pages'>>,
   query: string,
   maxTotalChars = 180_000,
-  maxCharsPerPage = 12_000
+  maxCharsPerPage = 12_000,
+  maxTotalTokens = Math.ceil(maxTotalChars / 3.5)
 ): SelectedContextResult {
   const totalPages = documents.reduce((sum, doc) => sum + doc.pages.length, 0);
   const terms = tokenizeQuery(query);
+  let clippedAnyPage = false;
 
-  const candidates = documents.flatMap((doc) =>
+  const rawCandidates = documents.flatMap((doc) =>
     doc.pages.map((page) => {
+      if (page.text.length > maxCharsPerPage) {
+        clippedAnyPage = true;
+      }
       const clipped = page.text.slice(0, maxCharsPerPage);
       const lower = clipped.toLowerCase();
-      let score = 0;
-      for (const term of terms) {
-        const count = countOccurrencesCapped(lower, term, 6);
-        if (count > 0) {
-          score += count * (term.length >= 5 ? 2 : 1);
-        }
-      }
+      const termCounts = terms.map((term) => countOccurrencesCapped(lower, term, 6));
       return {
         docId: doc.id,
         docName: doc.name,
         docPageCount: doc.pageCount,
         pageNumber: page.pageNumber,
         text: clipped,
-        score,
+        estTokens: estimateTokenCount(clipped),
+        termCounts,
+        score: 0,
       };
     })
   );
 
-  const totalCharsAll = candidates.reduce((sum, c) => sum + c.text.length, 0);
-  let chosen = candidates;
-  let truncated = false;
-
-  if (totalCharsAll > maxTotalChars) {
-    truncated = true;
-    const ranked = [...candidates].sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      return a.pageNumber - b.pageNumber;
-    });
-    const picked: typeof candidates = [];
-    let used = 0;
-    for (const item of ranked) {
-      if (item.text.trim().length === 0) continue;
-      if (used + item.text.length <= maxTotalChars || picked.length === 0) {
-        picked.push(item);
-        used += item.text.length;
-      }
-      if (used >= maxTotalChars) break;
+  // IDF-weighted scoring (BM25-lite saturation) so rare domain terms outrank boilerplate
+  const docCount = Math.max(1, rawCandidates.length);
+  const docFreq = terms.map((_, idx) => {
+    let df = 0;
+    for (const c of rawCandidates) {
+      if (c.termCounts[idx] > 0) df += 1;
     }
+    return df;
+  });
+
+  const candidates = rawCandidates.map((c) => {
+    let score = 0;
+    for (let i = 0; i < terms.length; i += 1) {
+      const tf = c.termCounts[i];
+      if (tf <= 0) continue;
+      const idf = Math.log(1 + (docCount - docFreq[i] + 0.5) / (docFreq[i] + 0.5));
+      const tfSat = tf / (tf + 1.2);
+      const lengthBoost = terms[i].length >= 5 ? 1.25 : 1.0;
+      score += idf * tfSat * lengthBoost;
+    }
+    return {
+      docId: c.docId,
+      docName: c.docName,
+      docPageCount: c.docPageCount,
+      pageNumber: c.pageNumber,
+      text: c.text,
+      estTokens: c.estTokens,
+      score,
+    };
+  });
+
+  const totalCharsAll = candidates.reduce((sum, c) => sum + c.text.length, 0);
+  const totalTokensAll = candidates.reduce((sum, c) => sum + c.estTokens, 0);
+  let chosen = candidates;
+  let truncated = clippedAnyPage;
+
+  if (totalCharsAll > maxTotalChars || totalTokensAll > maxTotalTokens) {
+    truncated = true;
+    const readable = candidates.filter((c) => c.text.trim().length > 0);
+    const maxScore = readable.reduce((max, c) => Math.max(max, c.score), 0);
+    const picked: typeof candidates = [];
+    let usedChars = 0;
+    let usedTokens = 0;
+
+    const fitsBudget = (item: (typeof candidates)[number], count: number) =>
+      (usedChars + item.text.length <= maxTotalChars && usedTokens + item.estTokens <= maxTotalTokens) ||
+      count === 0;
+
+    if (maxScore === 0 && readable.length > 0) {
+      // Vague/broad query with no lexical overlap: sample evenly across readable pages
+      const pickedIndices = new Set<number>();
+      const tryPick = (idx: number) => {
+        if (idx < 0 || idx >= readable.length || pickedIndices.has(idx)) return;
+        const item = readable[idx];
+        if (fitsBudget(item, pickedIndices.size)) {
+          pickedIndices.add(idx);
+          picked.push(item);
+          usedChars += item.text.length;
+          usedTokens += item.estTokens;
+        }
+      };
+
+      tryPick(0);
+      if (readable.length > 1) tryPick(readable.length - 1);
+
+      const interior = readable.length - 2;
+      if (interior > 0 && usedChars < maxTotalChars && usedTokens < maxTotalTokens) {
+        const avgChars = Math.max(1, totalCharsAll / readable.length);
+        const avgTokens = Math.max(1, totalTokensAll / readable.length);
+        const estSlots = Math.max(
+          1,
+          Math.min(
+            Math.floor((maxTotalChars - usedChars) / avgChars),
+            Math.floor((maxTotalTokens - usedTokens) / avgTokens)
+          )
+        );
+        const step = Math.max(1, interior / estSlots);
+        for (let k = 0; k < estSlots && usedChars < maxTotalChars && usedTokens < maxTotalTokens; k += 1) {
+          const idx = 1 + Math.min(interior - 1, Math.floor((k + 0.5) * step));
+          tryPick(idx);
+        }
+        for (let i = 1; i < readable.length - 1 && usedChars < maxTotalChars && usedTokens < maxTotalTokens; i += 1) {
+          tryPick(i);
+        }
+      }
+    } else {
+      const ranked = [...readable].sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return a.pageNumber - b.pageNumber;
+      });
+      for (const item of ranked) {
+        if (fitsBudget(item, picked.length)) {
+          picked.push(item);
+          usedChars += item.text.length;
+          usedTokens += item.estTokens;
+        }
+        if (usedChars >= maxTotalChars || usedTokens >= maxTotalTokens) break;
+      }
+    }
+
     chosen = picked.sort((a, b) =>
       a.docId === b.docId
         ? a.pageNumber - b.pageNumber
@@ -497,13 +572,34 @@ export function selectRelevantPagesForContext(
   };
 }
 
+export interface AllowedValidationDoc {
+  id: string;
+  name: string;
+  pageCount: number;
+  /** When supplied, snippets and matchedPhrase are verified verbatim against actual page text. */
+  pages?: PdfPageText[];
+}
+
 export function validateSearchResponsePayload(
   raw: unknown,
-  allowedDocs: Array<{ id: string; name: string; pageCount: number }>
+  allowedDocs: AllowedValidationDoc[]
 ): SearchMatch[] {
   if (!Array.isArray(raw)) return [];
   const docById = new Map(allowedDocs.map((d) => [d.id, d]));
-  const docByName = new Map(allowedDocs.map((d) => [d.name.toLowerCase(), d]));
+
+  // Only allow fallback lookup by filename when that filename is unambiguous across uploaded docs
+  const nameCounts = new Map<string, number>();
+  for (const d of allowedDocs) {
+    const key = d.name.toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+  }
+  const uniqueDocByName = new Map<string, AllowedValidationDoc>();
+  for (const d of allowedDocs) {
+    const key = d.name.toLowerCase();
+    if (nameCounts.get(key) === 1) {
+      uniqueDocByName.set(key, d);
+    }
+  }
 
   const results: SearchMatch[] = [];
   raw.forEach((item, index) => {
@@ -513,29 +609,70 @@ export function validateSearchResponsePayload(
     const rawFileName = typeof record.fileName === 'string' ? record.fileName.trim() : '';
     const doc =
       docById.get(rawFileId) ??
-      docByName.get(rawFileName.toLowerCase()) ??
+      (rawFileName ? uniqueDocByName.get(rawFileName.toLowerCase()) : undefined) ??
       (!rawFileId && !rawFileName && allowedDocs.length === 1 ? allowedDocs[0] : undefined);
     if (!doc) return;
 
     const rawPage = Number(record.pageNumber);
     const maxPage = Math.max(1, doc.pageCount);
-    const pageNumber = Number.isFinite(rawPage)
-      ? Math.max(1, Math.min(maxPage, Math.round(rawPage)))
-      : 1;
+    // Reject invalid or out-of-range page numbers instead of silently clamping to the wrong page.
+    if (!Number.isInteger(rawPage) || rawPage < 1 || rawPage > maxPage) {
+      // If we have actual page texts, allow repairing only when the snippet matches uniquely on another page
+      if (!doc.pages || doc.pages.length === 0) return;
+    }
+
+    let pageNumber = Number.isInteger(rawPage) && rawPage >= 1 && rawPage <= maxPage ? rawPage : null;
 
     const rawScore = Number(record.relevanceScore);
     const relevanceScore = Number.isFinite(rawScore)
       ? Math.max(0, Math.min(100, Math.round(rawScore)))
       : 50;
 
-    const snippet = typeof record.snippet === 'string' ? record.snippet.trim().slice(0, 800) : '';
+    let snippet = typeof record.snippet === 'string' ? record.snippet.trim().slice(0, 800) : '';
     const reason = typeof record.reason === 'string' ? record.reason.trim().slice(0, 450) : '';
-    const matchedPhrase =
+    let matchedPhrase =
       typeof record.matchedPhrase === 'string'
         ? record.matchedPhrase.trim().slice(0, 180)
         : '';
 
-    if (!snippet && !reason) return;
+    if (!snippet && !matchedPhrase) return;
+    if (!snippet) snippet = matchedPhrase;
+
+    // Enforce verbatim guarantee whenever page text is supplied
+    if (doc.pages && doc.pages.length > 0) {
+      const verifiedSnippet = verifyQuoteAgainstPages(doc.pages, pageNumber, snippet);
+      if (verifiedSnippet.verified && verifiedSnippet.pageNumber !== null) {
+        pageNumber = verifiedSnippet.pageNumber;
+        snippet = verifiedSnippet.text.slice(0, 800);
+      } else {
+        // Fallback: try verifying matchedPhrase strictly if snippet had minor framing noise
+        const verifiedPhrase = verifyQuoteAgainstPages(doc.pages, pageNumber, matchedPhrase);
+        if (verifiedPhrase.verified && verifiedPhrase.pageNumber !== null) {
+          pageNumber = verifiedPhrase.pageNumber;
+          matchedPhrase = verifiedPhrase.text.slice(0, 180);
+          snippet = verifiedPhrase.text.slice(0, 800);
+        } else {
+          // Drop non-verbatim / fabricated model output completely
+          return;
+        }
+      }
+
+      // Ensure matchedPhrase is actually verbatim on the verified page too
+      const pageObj = doc.pages.find((p) => p.pageNumber === pageNumber);
+      if (pageObj && matchedPhrase) {
+        const phraseSpan = findVerbatimSpan(pageObj.text, matchedPhrase);
+        if (phraseSpan) {
+          matchedPhrase = phraseSpan.text.trim().slice(0, 180);
+        } else {
+          // Clear unverified highlight phrase rather than highlighting wrong text
+          matchedPhrase = '';
+        }
+      }
+    } else if (pageNumber === null) {
+      return;
+    }
+
+    if (pageNumber === null) return;
 
     results.push({
       id: `${doc.id}-p${pageNumber}-${index}-${relevanceScore}`,
@@ -543,7 +680,7 @@ export function validateSearchResponsePayload(
       fileName: doc.name,
       pageNumber,
       relevanceScore,
-      snippet: snippet || matchedPhrase,
+      snippet,
       matchedPhrase,
       reason: reason || 'Directly relevant to your question.',
     });
@@ -554,26 +691,34 @@ export function validateSearchResponsePayload(
 
 /**
  * Remaps inline 1-based citation markers like `[1]` or `[1, 3]` after matches
- * have been validated and re-sorted, dropping any dangling citation numbers.
+ * have been validated and re-sorted, dropping any dangling citation numbers and
+ * deduplicating adjacent duplicate markers like `[1][1]`.
  */
 export function remapAnswerCitations(
   answer: string,
   origToNew1Based: Map<number, number>
 ): string {
   if (!answer.trim()) return '';
-  return answer
+  const remapped = answer
     .replace(/\[(\d+(?:\s*,\s*\d+)*)\]/g, (_full, group: string) => {
-      const remapped = group
+      const mapped = group
         .split(',')
         .map((n) => origToNew1Based.get(Number(n.trim())))
         .filter((n): n is number => n !== undefined && n >= 1);
-      const unique = Array.from(new Set(remapped));
+      const unique = Array.from(new Set(mapped));
       if (unique.length === 0) return '';
       return unique.map((n) => `[${n}]`).join('');
+    })
+    .replace(/(?:\[\d+\])+/g, (cluster) => {
+      const nums = Array.from(cluster.matchAll(/\[(\d+)\]/g), (m) => m[1]);
+      return Array.from(new Set(nums))
+        .map((n) => `[${n}]`)
+        .join('');
     })
     .replace(/[ \t]+([.,;:!?])/g, '$1')
     .replace(/[ \t]{2,}/g, ' ')
     .trim();
+  return remapped;
 }
 
 export type AnswerSegment =

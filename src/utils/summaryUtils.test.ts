@@ -34,13 +34,19 @@ test('selectPagesForSummary keeps first and last pages when truncated', () => {
   assert.equal(selected.totalPages, 6);
 });
 
-test('validateDocumentSummaryPayload clamps page numbers and filters empty entries', () => {
+test('selectPagesForSummary flags truncation when a single page is clipped', () => {
+  const selected = selectPagesForSummary([{ pageNumber: 1, text: 'a'.repeat(200) }], 1000, 50);
+  assert.equal(selected.truncated, true);
+});
+
+test('validateDocumentSummaryPayload drops out-of-range and unanalyzed page refs instead of clamping', () => {
   const summary = validateDocumentSummaryPayload(
     {
       overview: '  A concise policy summary.  ',
       keyTakeaways: [
         { text: 'Data encrypted with AES-256.', pageNumber: 2 },
-        { text: 'Clamped page ref.', pageNumber: 99 },
+        { text: 'Out-of-range page ref.', pageNumber: 99 },
+        { text: 'Unanalyzed page ref.', pageNumber: 3 },
         { text: '   ', pageNumber: 1 },
         'String fallback item',
       ],
@@ -51,18 +57,20 @@ test('validateDocumentSummaryPayload clamps page numbers and filters empty entri
       documentId: 'doc-1',
       documentName: 'Policy.pdf',
       pageCount: 5,
-      pagesAnalyzed: 5,
+      pagesAnalyzed: 2,
       totalPages: 5,
-      truncated: false,
+      truncated: true,
       model: 'gemini-helium',
+      allowedPageNumbers: new Set([2, 4]),
     }
   );
 
   assert.equal(summary.overview, 'A concise policy summary.');
-  assert.equal(summary.keyTakeaways.length, 3);
+  assert.equal(summary.keyTakeaways.length, 4);
   assert.equal(summary.keyTakeaways[0].pageNumber, 2);
-  assert.equal(summary.keyTakeaways[1].pageNumber, 5);
+  assert.equal(summary.keyTakeaways[1].pageNumber, null);
   assert.equal(summary.keyTakeaways[2].pageNumber, null);
+  assert.equal(summary.keyTakeaways[3].pageNumber, null);
   assert.equal(summary.keyFiguresAndDates[0].pageNumber, 4);
   assert.equal(summary.actionItemsAndRisks[0].pageNumber, null);
 });

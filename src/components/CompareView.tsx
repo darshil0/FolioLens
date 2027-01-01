@@ -1,4 +1,4 @@
-import { type FormEvent, useMemo, useState } from 'react';
+import { type FormEvent, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeftRight,
   ArrowUpRight,
@@ -21,6 +21,7 @@ import type {
 } from '../types';
 import {
   comparisonToCsv,
+  countTotalOccurrencesInDoc,
   findMatchingPagesForTerm,
   findSharedTermsBetweenMatches,
   partitionMatchesByDocs,
@@ -58,6 +59,8 @@ interface CompareViewProps {
   onRightDocChange: (docId: string, page: number) => void;
   onLeftPageChange: (page: number) => void;
   onRightPageChange: (page: number) => void;
+  syncPages: boolean;
+  onSyncPagesChange: (sync: boolean) => void;
   onSharedHighlightChange: (value: string) => void;
   onClearExactPhrase: (side: 'left' | 'right') => void;
   onSwap: () => void;
@@ -114,6 +117,8 @@ export function CompareView({
   onRightDocChange,
   onLeftPageChange,
   onRightPageChange,
+  syncPages,
+  onSyncPagesChange,
   onSharedHighlightChange,
   onClearExactPhrase,
   onSwap,
@@ -136,7 +141,6 @@ export function CompareView({
   onDismissDiffError,
   onJumpToDiffQuote,
 }: CompareViewProps) {
-  const [syncPages, setSyncPages] = useState(false);
   const [mobileSide, setMobileSide] = useState<'left' | 'right'>('left');
   const [diffFocus, setDiffFocus] = useState('');
   const [leftRangeInput, setLeftRangeInput] = useState('');
@@ -156,6 +160,10 @@ export function CompareView({
       null,
     [records, rightDocId]
   );
+
+  useEffect(() => {
+    setSeverityFilter('all');
+  }, [leftRecord?.meta.id, rightRecord?.meta.id]);
 
   const parsedLeftRange = useMemo(
     () => parsePageRange(leftRangeInput, leftRecord?.meta.pageCount ?? 1),
@@ -200,23 +208,25 @@ export function CompareView({
     [leftMatches, rightMatches]
   );
 
+  const deferredSharedHighlight = useDeferredValue(sharedHighlight);
+
   const leftLocalHits = useMemo(
-    () => findMatchingPagesForTerm(leftRecord?.meta ?? null, sharedHighlight),
-    [leftRecord?.meta, sharedHighlight]
+    () => findMatchingPagesForTerm(leftRecord?.meta ?? null, deferredSharedHighlight),
+    [leftRecord?.meta, deferredSharedHighlight]
   );
 
   const rightLocalHits = useMemo(
-    () => findMatchingPagesForTerm(rightRecord?.meta ?? null, sharedHighlight),
-    [rightRecord?.meta, sharedHighlight]
+    () => findMatchingPagesForTerm(rightRecord?.meta ?? null, deferredSharedHighlight),
+    [rightRecord?.meta, deferredSharedHighlight]
   );
 
   const leftHitTotal = useMemo(
-    () => leftLocalHits.reduce((sum, h) => sum + h.count, 0),
-    [leftLocalHits]
+    () => countTotalOccurrencesInDoc(leftRecord?.meta ?? null, deferredSharedHighlight),
+    [leftRecord?.meta, deferredSharedHighlight]
   );
   const rightHitTotal = useMemo(
-    () => rightLocalHits.reduce((sum, h) => sum + h.count, 0),
-    [rightLocalHits]
+    () => countTotalOccurrencesInDoc(rightRecord?.meta ?? null, deferredSharedHighlight),
+    [rightRecord?.meta, deferredSharedHighlight]
   );
 
   const highlightTerms = useMemo(() => {
@@ -424,7 +434,7 @@ export function CompareView({
             {compareMode === 'pdfs' && (
               <button
                 type="button"
-                onClick={() => setSyncPages((s) => !s)}
+                onClick={() => onSyncPagesChange(!syncPages)}
                 aria-pressed={syncPages}
                 data-testid="compare-sync-pages-btn"
                 title="Step page numbers together in both PDFs"
@@ -440,7 +450,11 @@ export function CompareView({
             )}
             <button
               type="button"
-              onClick={onSwap}
+              onClick={() => {
+                setLeftRangeInput(rightRangeInput);
+                setRightRangeInput(leftRangeInput);
+                onSwap();
+              }}
               aria-label="Swap left and right PDFs"
               data-testid="compare-swap-btn"
               title="Swap left and right documents"
@@ -730,11 +744,15 @@ export function CompareView({
                     }`}
                   />
                 </div>
-                {(parsedLeftRange.error || parsedRightRange.error) && (
+                {(parsedLeftRange.error || parsedRightRange.error) ? (
                   <span role="alert" className="text-red-700">
                     {parsedLeftRange.error || parsedRightRange.error}
                   </span>
-                )}
+                ) : (parsedLeftRange.note || parsedRightRange.note) ? (
+                  <span className="text-amber-800">
+                    {parsedLeftRange.note || parsedRightRange.note}
+                  </span>
+                ) : null}
               </div>
             </form>
 

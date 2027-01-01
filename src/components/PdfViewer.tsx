@@ -86,29 +86,27 @@ function PageThumbnail({
     let task: { cancel: () => void; promise: Promise<void> } | null = null;
 
     async function renderThumb() {
+      let pdfPage: Awaited<ReturnType<typeof record.proxy.getPage>> | null = null;
       try {
-        const pdfPage = await record.proxy.getPage(pageNumber);
-        if (cancelled) {
-          if (typeof pdfPage.cleanup === 'function') pdfPage.cleanup();
-          return;
-        }
+        pdfPage = await record.proxy.getPage(pageNumber);
+        if (cancelled) return;
         const base = pdfPage.getViewport({ scale: 1 });
         const scale = 88 / Math.max(1, base.width);
         const vp = pdfPage.getViewport({ scale });
         const canvas = thumbCanvasRef.current;
-        if (!canvas || cancelled) {
-          if (typeof pdfPage.cleanup === 'function') pdfPage.cleanup();
-          return;
-        }
+        if (!canvas || cancelled) return;
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
         canvas.width = Math.ceil(vp.width);
         canvas.height = Math.ceil(vp.height);
         task = pdfPage.render({ canvasContext: ctx, canvas, viewport: vp });
         await task.promise;
-        if (typeof pdfPage.cleanup === 'function') pdfPage.cleanup();
       } catch {
         // Ignore cancelled or failed thumbnail previews quietly
+      } finally {
+        if (pdfPage && typeof pdfPage.cleanup === 'function') {
+          pdfPage.cleanup();
+        }
       }
     }
 
@@ -188,6 +186,7 @@ export function PdfViewer({
   });
   const [pageInput, setPageInput] = useState<string>(String(pageNumber));
   const [activeOccurrenceIdx, setActiveOccurrenceIdx] = useState<number>(0);
+  const [activeExactGroupIdx, setActiveExactGroupIdx] = useState<number>(0);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [showNavPanel, setShowNavPanel] = useState<boolean>(false);
   const [navTab, setNavTab] = useState<'pages' | 'outline'>('pages');
@@ -305,6 +304,11 @@ export function PdfViewer({
     setActiveOccurrenceIdx(0);
   }, [highlightQuery]);
 
+  // Reset repeated exact-phrase occurrence pointer when doc, page, or phrase changes
+  useEffect(() => {
+    setActiveExactGroupIdx(0);
+  }, [exactPhrase, activeRecord?.meta.id, safePage]);
+
   // Compute CSS highlight rectangles directly from cached text geometry (instant, zero canvas redraw!)
   const highlightRects = useMemo(() => {
     if (!activeRecord) return [];
@@ -312,11 +316,27 @@ export function PdfViewer({
     return computePageHighlightRects(geometry, deferredHighlightQuery, exactPhrase);
   }, [activeRecord, safePage, deferredHighlightQuery, exactPhrase]);
 
+  const exactMatchGroups = useMemo(() => {
+    if (!exactPhrase?.trim() || highlightRects.length === 0) return [];
+    const seen = new Set<number>();
+    const ordered: number[] = [];
+    for (const r of highlightRects) {
+      if (r.exact && !seen.has(r.matchGroup)) {
+        seen.add(r.matchGroup);
+        ordered.push(r.matchGroup);
+      }
+    }
+    return ordered;
+  }, [exactPhrase, highlightRects]);
+
   const activeOccurrence = occurrences[activeOccurrenceIdx] ?? null;
   const activeRectGroup = useMemo(() => {
     if (highlightRects.length === 0) return -1;
+    if (exactMatchGroups.length > 0) {
+      const clampedIdx = Math.max(0, Math.min(exactMatchGroups.length - 1, activeExactGroupIdx));
+      return exactMatchGroups[clampedIdx];
+    }
     if (
-      !exactPhrase &&
       activeOccurrence &&
       activeOccurrence.fileId === activeRecord?.meta.id &&
       activeOccurrence.pageNumber === safePage
@@ -329,7 +349,14 @@ export function PdfViewer({
     const firstExact = highlightRects.find((r) => r.exact);
     if (firstExact) return firstExact.matchGroup;
     return highlightRects[0].matchGroup;
-  }, [highlightRects, exactPhrase, activeOccurrence, activeRecord?.meta.id, safePage]);
+  }, [
+    highlightRects,
+    exactMatchGroups,
+    activeExactGroupIdx,
+    activeOccurrence,
+    activeRecord?.meta.id,
+    safePage,
+  ]);
 
   // Render PDF page onto canvas at crisp DPR scaling, cancelling stale tasks
   useEffect(() => {
@@ -338,12 +365,10 @@ export function PdfViewer({
     setRenderError(null);
 
     async function drawPage() {
+      let pdfPage: Awaited<ReturnType<NonNullable<typeof activeRecord>['proxy']['getPage']>> | null = null;
       try {
-        const pdfPage = await activeRecord!.proxy.getPage(safePage);
-        if (cancelled) {
-          if (typeof pdfPage.cleanup === 'function') pdfPage.cleanup();
-          return;
-        }
+        pdfPage = await activeRecord!.proxy.getPage(safePage);
+        if (cancelled) return;
 
         const baseViewport = pdfPage.getViewport({ scale: 1 });
         const fitScale = containerWidth / Math.max(1, baseViewport.width);
@@ -381,9 +406,6 @@ export function PdfViewer({
         renderTaskRef.current = task;
         await task.promise;
         renderTaskRef.current = null;
-        if (typeof pdfPage.cleanup === 'function') {
-          pdfPage.cleanup();
-        }
       } catch (err) {
         if (
           err &&
@@ -395,6 +417,10 @@ export function PdfViewer({
         }
         if (!cancelled) {
           setRenderError('Could not render this PDF page.');
+        }
+      } finally {
+        if (pdfPage && typeof pdfPage.cleanup === 'function') {
+          pdfPage.cleanup();
         }
       }
     }
@@ -420,7 +446,7 @@ export function PdfViewer({
     const targetTop = (firstMatch.topPct / 100) * pageHeightRef.current;
     const desiredScroll = Math.max(0, targetTop - container.clientHeight * 0.3);
     container.scrollTo({ top: desiredScroll, behavior: 'smooth' });
-  }, [activeRecord?.meta.id, safePage, exactPhrase, activeRectGroup, activeOccurrenceIdx, highlightRects]);
+  }, [activeRecord?.meta.id, safePage, exactPhrase, activeRectGroup, activeOccurrenceIdx, activeExactGroupIdx, highlightRects]);
 
   function commitPageInput() {
     if (!activeRecord) return;
@@ -645,6 +671,39 @@ export function PdfViewer({
               )}
             </div>
           </div>
+
+          {exactMatchGroups.length > 1 && (
+            <div
+              className="flex items-center gap-0.5 rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 shrink-0"
+              aria-label="Step repeated exact quote occurrences on this page"
+            >
+              <span className="font-mono text-[11px] tabular-nums text-amber-900">
+                Quote {Math.min(activeExactGroupIdx + 1, exactMatchGroups.length)}/{exactMatchGroups.length}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setActiveExactGroupIdx(
+                    (idx) => ((idx - 1) % exactMatchGroups.length + exactMatchGroups.length) % exactMatchGroups.length
+                  )
+                }
+                aria-label="Previous exact quote occurrence on page"
+                className="inline-flex h-5 w-5 items-center justify-center rounded text-amber-800 hover:bg-amber-100"
+              >
+                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setActiveExactGroupIdx((idx) => (idx + 1) % exactMatchGroups.length)
+                }
+                aria-label="Next exact quote occurrence on page"
+                className="inline-flex h-5 w-5 items-center justify-center rounded text-amber-800 hover:bg-amber-100"
+              >
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
 
           <div className="flex items-center gap-1 shrink-0">
             <button

@@ -1,7 +1,12 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import type { PdfDocumentMeta, PdfPageText, ViewerOccurrence } from '../types';
+import type {
+  PdfDocumentMeta,
+  PdfPageText,
+  PersistedOcrWordBox,
+  ViewerOccurrence,
+} from '../types';
 import {
   buildNormalizedIndexMap,
   findHighlightRanges,
@@ -12,7 +17,70 @@ import {
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 
 const MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB safety cap
+const MAX_PAGES_PER_DOC = 2000;
 const SCANNED_PAGE_CHAR_THRESHOLD = 25;
+const OCR_WORKER_IDLE_MS = 60_000;
+
+type TesseractWorker = Awaited<ReturnType<(typeof import('tesseract.js'))['createWorker']>>;
+
+let sharedOcrWorkerPromise: Promise<TesseractWorker> | null = null;
+let sharedOcrIdleTimer: ReturnType<typeof setTimeout> | null = null;
+let activeOcrUsers = 0;
+
+function clearOcrIdleTimer(): void {
+  if (sharedOcrIdleTimer !== null) {
+    clearTimeout(sharedOcrIdleTimer);
+    sharedOcrIdleTimer = null;
+  }
+}
+
+async function acquireOcrWorker(): Promise<TesseractWorker> {
+  clearOcrIdleTimer();
+  activeOcrUsers += 1;
+  if (!sharedOcrWorkerPromise) {
+    sharedOcrWorkerPromise = (async () => {
+      const { createWorker } = await import('tesseract.js');
+      return createWorker('eng');
+    })();
+  }
+  try {
+    return await sharedOcrWorkerPromise;
+  } catch (err) {
+    sharedOcrWorkerPromise = null;
+    activeOcrUsers = Math.max(0, activeOcrUsers - 1);
+    throw err;
+  }
+}
+
+export async function disposeOcrWorker(): Promise<void> {
+  clearOcrIdleTimer();
+  const pending = sharedOcrWorkerPromise;
+  sharedOcrWorkerPromise = null;
+  if (!pending) return;
+  try {
+    const worker = await pending;
+    await worker.terminate().catch(() => {});
+  } catch {
+    // Worker failed during creation; nothing left to terminate
+  }
+}
+
+function releaseOcrWorker(terminateImmediately: boolean): void {
+  activeOcrUsers = Math.max(0, activeOcrUsers - 1);
+  if (terminateImmediately) {
+    void disposeOcrWorker();
+    return;
+  }
+  if (activeOcrUsers === 0 && sharedOcrWorkerPromise) {
+    clearOcrIdleTimer();
+    sharedOcrIdleTimer = setTimeout(() => {
+      sharedOcrIdleTimer = null;
+      if (activeOcrUsers === 0) {
+        void disposeOcrWorker();
+      }
+    }, OCR_WORKER_IDLE_MS);
+  }
+}
 
 export interface NormalizedTextBox {
   str: string;
@@ -53,6 +121,40 @@ export interface LoadedPdfRecord {
   destroy: () => Promise<void>;
 }
 
+function buildGeometryFromOcrBoxes(wordBoxes: PersistedOcrWordBox[]): PageTextGeometry {
+  const boxes: NormalizedTextBox[] = [];
+  const spans: Array<{ start: number; end: number; boxIndex: number }> = [];
+  const parts: string[] = [];
+  let cursor = 0;
+
+  for (const w of wordBoxes) {
+    const str = w.str;
+    if (!str) continue;
+    if (parts.length > 0) {
+      parts.push(' ');
+      cursor += 1;
+    }
+    const boxIndex = boxes.length;
+    boxes.push({
+      str,
+      bold: false,
+      xRatio: Math.max(0, Math.min(1, w.xRatio)),
+      yRatio: Math.max(0, Math.min(1, w.yRatio)),
+      wRatio: Math.max(0, Math.min(1, w.wRatio)),
+      hRatio: Math.max(0, Math.min(1, w.hRatio)),
+    });
+    spans.push({ start: cursor, end: cursor + str.length, boxIndex });
+    parts.push(str);
+    cursor += str.length;
+  }
+
+  return {
+    fullText: parts.join(''),
+    boxes,
+    spans,
+  };
+}
+
 export async function loadAndIndexPdf(file: File): Promise<LoadedPdfRecord> {
   const isPdf =
     file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
@@ -81,6 +183,7 @@ export async function loadPdfFromArrayBuffer(
     sizeBytes: number;
     addedAt?: number;
     ocrPagesOverride?: PdfPageText[];
+    ocrWordBoxesByPage?: Record<number, PersistedOcrWordBox[]>;
     ocrCompleted?: boolean;
   }
 ): Promise<LoadedPdfRecord> {
@@ -96,6 +199,7 @@ export async function loadPdfFromArrayBuffer(
   try {
     proxy = await loadingTask.promise;
   } catch (err) {
+    await loadingTask.destroy().catch(() => {});
     const name =
       err && typeof err === 'object' && 'name' in err
         ? String((err as { name: unknown }).name)
@@ -107,100 +211,161 @@ export async function loadPdfFromArrayBuffer(
   }
 
   const pageCount = proxy.numPages;
+  if (pageCount > MAX_PAGES_PER_DOC) {
+    await loadingTask.destroy().catch(() => {});
+    throw new Error(
+      `"${options.name}" has ${pageCount} pages, which exceeds the ${MAX_PAGES_PER_DOC}-page limit.`
+    );
+  }
+
   const pages: PdfPageText[] = [];
   const scannedPages: number[] = [];
   const geometryCache = new Map<number, PageTextGeometry>();
   const overrideByPage = new Map<number, string>(
     (options.ocrPagesOverride ?? []).map((p) => [p.pageNumber, p.text])
   );
+  const savedOcrBoxes = options.ocrWordBoxesByPage ?? {};
 
   try {
     for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
       const page = await proxy.getPage(pageNumber);
-      const viewport = page.getViewport({ scale: 1 });
-      const textContent = await page.getTextContent();
-      const styles = (textContent.styles ?? {}) as Record<
-        string,
-        { fontFamily?: string } | undefined
-      >;
+      try {
+        const viewport = page.getViewport({ scale: 1 });
+        const textContent = await page.getTextContent();
+        const styles = (textContent.styles ?? {}) as Record<
+          string,
+          { fontFamily?: string } | undefined
+        >;
 
-      const boxes: NormalizedTextBox[] = [];
-      const spans: Array<{ start: number; end: number; boxIndex: number }> = [];
-      const parts: string[] = [];
-      let cursor = 0;
-      let prevY: number | null = null;
+        const boxes: NormalizedTextBox[] = [];
+        const spans: Array<{ start: number; end: number; boxIndex: number }> = [];
+        const parts: string[] = [];
+        let cursor = 0;
+        let prevY: number | null = null;
 
-      for (const item of textContent.items) {
-        if (!('str' in item) || typeof item.str !== 'string') continue;
-        const str = item.str;
-        if (!str.length && !item.hasEOL) continue;
+        for (const item of textContent.items) {
+          if (!('str' in item) || typeof item.str !== 'string') continue;
+          const str = item.str;
+          if (!str.length && !item.hasEOL) continue;
 
-        const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
-        const fontHeight =
-          Math.hypot(tx[2], tx[3]) ||
-          Math.hypot(tx[0], tx[1]) ||
-          Math.abs(item.height) ||
-          10;
-        const x = tx[4];
-        const baselineY = tx[5];
-        const top = baselineY - fontHeight * 0.88;
-        const width = Math.max(0, item.width * (viewport.scale || 1));
-        const height = Math.max(fontHeight * 1.12, 4);
+          const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+          const fontHeight =
+            Math.hypot(tx[2], tx[3]) ||
+            Math.hypot(tx[0], tx[1]) ||
+            Math.abs(item.height) ||
+            10;
+          const baselineX = tx[4];
+          const baselineY = tx[5];
+          const scale = viewport.scale || 1;
+          const rawAdvance = Math.max(0, item.width * scale);
 
-        const fontKey = 'fontName' in item && typeof item.fontName === 'string' ? item.fontName : '';
-        const fontFamily = styles[fontKey]?.fontFamily ?? '';
-        const bold = /bold|black|heavy|semibold/i.test(`${fontKey} ${fontFamily}`);
+          // Compute rotated-aware bounding box using the transformed basis vectors
+          const isRotated = Math.abs(tx[1]) > 0.05;
+          let left: number;
+          let top: number;
+          let width: number;
+          let height: number;
 
-        if (parts.length > 0) {
-          const yDiff = prevY !== null ? Math.abs(baselineY - prevY) : 0;
-          const needsBreak = yDiff > fontHeight * 0.55;
-          const prevPart = parts[parts.length - 1];
-          const sep = needsBreak ? '\n' : prevPart.endsWith(' ') || str.startsWith(' ') ? '' : ' ';
-          if (sep) {
-            parts.push(sep);
-            cursor += sep.length;
+          if (isRotated) {
+            const advanceLen = Math.hypot(tx[0], tx[1]) || 1;
+            const advX = (tx[0] / advanceLen) * rawAdvance;
+            const advY = (tx[1] / advanceLen) * rawAdvance;
+            const upLen = Math.hypot(tx[2], tx[3]) || 1;
+            const ascX = -(tx[2] / upLen) * fontHeight * 0.88;
+            const ascY = -(tx[3] / upLen) * fontHeight * 0.88;
+            const descX = (tx[2] / upLen) * fontHeight * 0.24;
+            const descY = (tx[3] / upLen) * fontHeight * 0.24;
+
+            const xs = [
+              baselineX + ascX,
+              baselineX + descX,
+              baselineX + advX + ascX,
+              baselineX + advX + descX,
+            ];
+            const ys = [
+              baselineY + ascY,
+              baselineY + descY,
+              baselineY + advY + ascY,
+              baselineY + advY + descY,
+            ];
+            left = Math.min(...xs);
+            top = Math.min(...ys);
+            width = Math.max(4, Math.max(...xs) - left);
+            height = Math.max(4, Math.max(...ys) - top);
+          } else {
+            left = baselineX;
+            top = baselineY - fontHeight * 0.88;
+            width = rawAdvance;
+            height = Math.max(fontHeight * 1.12, 4);
           }
+
+          const fontKey = 'fontName' in item && typeof item.fontName === 'string' ? item.fontName : '';
+          const fontFamily = styles[fontKey]?.fontFamily ?? '';
+          const bold = /bold|black|heavy|semibold/i.test(`${fontKey} ${fontFamily}`);
+
+          if (parts.length > 0) {
+            const yDiff = prevY !== null ? Math.abs(baselineY - prevY) : 0;
+            const needsBreak = yDiff > fontHeight * 0.55;
+            const prevPart = parts[parts.length - 1];
+            const sep = needsBreak ? '\n' : prevPart.endsWith(' ') || str.startsWith(' ') ? '' : ' ';
+            if (sep) {
+              parts.push(sep);
+              cursor += sep.length;
+            }
+          }
+
+          if (str.length > 0) {
+            const boxIndex = boxes.length;
+            boxes.push({
+              str,
+              bold,
+              xRatio: viewport.width > 0 ? Math.max(0, Math.min(1, left / viewport.width)) : 0,
+              yRatio: viewport.height > 0 ? Math.max(0, Math.min(1, top / viewport.height)) : 0,
+              wRatio: viewport.width > 0 ? Math.max(0, Math.min(1, width / viewport.width)) : 0,
+              hRatio: viewport.height > 0 ? Math.max(0, Math.min(1, height / viewport.height)) : 0,
+            });
+            spans.push({ start: cursor, end: cursor + str.length, boxIndex });
+            parts.push(str);
+            cursor += str.length;
+          }
+
+          if (item.hasEOL) {
+            parts.push('\n');
+            cursor += 1;
+          }
+          prevY = baselineY;
         }
 
-        if (str.length > 0) {
-          const boxIndex = boxes.length;
-          boxes.push({
-            str,
-            bold,
-            xRatio: viewport.width > 0 ? Math.max(0, Math.min(1, x / viewport.width)) : 0,
-            yRatio: viewport.height > 0 ? Math.max(0, Math.min(1, top / viewport.height)) : 0,
-            wRatio: viewport.width > 0 ? Math.max(0, Math.min(1, width / viewport.width)) : 0,
-            hRatio: viewport.height > 0 ? Math.max(0, Math.min(1, height / viewport.height)) : 0,
-          });
-          spans.push({ start: cursor, end: cursor + str.length, boxIndex });
-          parts.push(str);
-          cursor += str.length;
+        const extractedText = parts.join('');
+        const overrideText = overrideByPage.get(pageNumber);
+        const persistedBoxes = savedOcrBoxes[pageNumber];
+        const useOverride =
+          Boolean(options.ocrCompleted) &&
+          overrideText !== undefined &&
+          overrideText.replace(/\s+/g, '').length > extractedText.replace(/\s+/g, '').length;
+
+        if (useOverride && Array.isArray(persistedBoxes) && persistedBoxes.length > 0) {
+          const ocrGeometry = buildGeometryFromOcrBoxes(persistedBoxes);
+          const finalText = ocrGeometry.fullText || overrideText!;
+          pages.push({ pageNumber, text: finalText });
+          geometryCache.set(pageNumber, ocrGeometry);
+        } else {
+          const finalText = useOverride ? overrideText! : extractedText;
+          pages.push({ pageNumber, text: finalText });
+          geometryCache.set(pageNumber, { fullText: finalText, boxes, spans });
         }
 
-        if (item.hasEOL) {
-          parts.push('\n');
-          cursor += 1;
+        const pageTextForScanCheck = pages[pages.length - 1].text;
+        if (
+          !options.ocrCompleted &&
+          pageTextForScanCheck.replace(/\s+/g, '').length < SCANNED_PAGE_CHAR_THRESHOLD
+        ) {
+          scannedPages.push(pageNumber);
         }
-        prevY = baselineY;
-      }
-
-      const extractedText = parts.join('');
-      const overrideText = overrideByPage.get(pageNumber);
-      const useOverride =
-        Boolean(options.ocrCompleted) &&
-        overrideText !== undefined &&
-        overrideText.replace(/\s+/g, '').length > extractedText.replace(/\s+/g, '').length;
-
-      const finalText = useOverride ? overrideText! : extractedText;
-      pages.push({ pageNumber, text: finalText });
-      geometryCache.set(pageNumber, { fullText: finalText, boxes, spans });
-
-      if (!options.ocrCompleted && finalText.replace(/\s+/g, '').length < SCANNED_PAGE_CHAR_THRESHOLD) {
-        scannedPages.push(pageNumber);
-      }
-
-      if (typeof page.cleanup === 'function') {
-        page.cleanup();
+      } finally {
+        if (typeof page.cleanup === 'function') {
+          page.cleanup();
+        }
       }
     }
   } catch (err) {
@@ -220,6 +385,7 @@ export async function loadPdfFromArrayBuffer(
       pages,
       scannedPages,
       ocrCompleted: Boolean(options.ocrCompleted),
+      ocrWordBoxesByPage: Object.keys(savedOcrBoxes).length > 0 ? savedOcrBoxes : undefined,
     },
     rawBytes: storedBytes,
     proxy,
@@ -243,8 +409,8 @@ export interface OcrProgress {
 
 /**
  * Runs client-side OCR via lazily loaded tesseract.js on the specified pages
- * (or all detected scanned pages). Extracts both searchable text and word-level
- * normalized highlight geometry so matches highlight cleanly in the viewer.
+ * (or all detected scanned pages). Extracts both searchable text and persisted
+ * word-level normalized highlight geometry so highlights survive refresh.
  */
 export async function runOcrOnPdfRecord(
   record: LoadedPdfRecord,
@@ -262,7 +428,7 @@ export async function runOcrOnPdfRecord(
         : record.meta.pages.map((p) => p.pageNumber);
 
   const uniquePages = Array.from(new Set(targetPages))
-    .filter((p) => p >= 1 && p <= record.meta.pageCount)
+    .filter((p) => Number.isInteger(p) && p >= 1 && p <= record.meta.pageCount)
     .sort((a, b) => a - b);
 
   if (uniquePages.length === 0) {
@@ -279,15 +445,19 @@ export async function runOcrOnPdfRecord(
     status: 'Loading text recognition engine…',
   });
 
-  const { createWorker } = await import('tesseract.js');
-  const worker = await createWorker('eng');
+  const worker = await acquireOcrWorker();
 
   const updatedPages = record.meta.pages.map((p) => ({ ...p }));
   const updatedGeometry = new Map(record.geometryCache);
+  const updatedOcrBoxes: Record<number, PersistedOcrWordBox[]> = {
+    ...(record.meta.ocrWordBoxesByPage ?? {}),
+  };
+  let workerBroken = false;
 
   try {
     for (let i = 0; i < uniquePages.length; i += 1) {
       if (options?.signal?.aborted) {
+        workerBroken = true;
         throw new DOMException('OCR cancelled', 'AbortError');
       }
 
@@ -300,73 +470,99 @@ export async function runOcrOnPdfRecord(
       });
 
       const pdfPage = await record.proxy.getPage(pageNumber);
-      const viewport = pdfPage.getViewport({ scale: 2 });
       const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.ceil(viewport.width));
-      canvas.height = Math.max(1, Math.ceil(viewport.height));
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        if (typeof pdfPage.cleanup === 'function') pdfPage.cleanup();
-        continue;
-      }
+      try {
+        const viewport = pdfPage.getViewport({ scale: 2 });
+        canvas.width = Math.max(1, Math.ceil(viewport.width));
+        canvas.height = Math.max(1, Math.ceil(viewport.height));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) continue;
 
-      await pdfPage.render({
-        canvasContext: ctx,
-        canvas,
-        viewport,
-      }).promise;
+        await pdfPage.render({
+          canvasContext: ctx,
+          canvas,
+          viewport,
+        }).promise;
 
-      const result = await worker.recognize(canvas);
-      if (typeof pdfPage.cleanup === 'function') pdfPage.cleanup();
+        if (options?.signal?.aborted) {
+          throw new DOMException('OCR cancelled', 'AbortError');
+        }
 
-      const rawText = (result.data.text ?? '').trim();
-      const boxes: NormalizedTextBox[] = [];
-      const spans: Array<{ start: number; end: number; boxIndex: number }> = [];
-      const parts: string[] = [];
-      let cursor = 0;
+        const result = await worker.recognize(canvas);
+        const rawText = (result.data.text ?? '').trim();
+        const boxes: NormalizedTextBox[] = [];
+        const persistedBoxes: PersistedOcrWordBox[] = [];
+        const spans: Array<{ start: number; end: number; boxIndex: number }> = [];
+        const parts: string[] = [];
+        let cursor = 0;
 
-      const ocrWords =
-        (
-          result.data as unknown as {
-            words?: Array<{
-              text: string;
-              bbox: { x0: number; y0: number; x1: number; y1: number };
-            }>;
+        const ocrWords =
+          (
+            result.data as unknown as {
+              words?: Array<{
+                text: string;
+                bbox: { x0: number; y0: number; x1: number; y1: number };
+              }>;
+            }
+          ).words ?? [];
+
+        if (ocrWords.length > 0 && canvas.width > 0 && canvas.height > 0) {
+          for (const w of ocrWords) {
+            const str = (w.text ?? '').trim();
+            if (!str) continue;
+            if (parts.length > 0) {
+              parts.push(' ');
+              cursor += 1;
+            }
+            const x = Math.max(0, Math.min(1, w.bbox.x0 / canvas.width));
+            const y = Math.max(0, Math.min(1, w.bbox.y0 / canvas.height));
+            const width = Math.max(0, Math.min(1, (w.bbox.x1 - w.bbox.x0) / canvas.width));
+            const height = Math.max(0, Math.min(1, (w.bbox.y1 - w.bbox.y0) / canvas.height));
+            const boxIndex = boxes.length;
+            boxes.push({
+              str,
+              bold: false,
+              xRatio: x,
+              yRatio: y,
+              wRatio: width,
+              hRatio: height,
+            });
+            persistedBoxes.push({
+              str,
+              xRatio: Number(x.toFixed(4)),
+              yRatio: Number(y.toFixed(4)),
+              wRatio: Number(width.toFixed(4)),
+              hRatio: Number(height.toFixed(4)),
+            });
+            spans.push({ start: cursor, end: cursor + str.length, boxIndex });
+            parts.push(str);
+            cursor += str.length;
           }
-        ).words ?? [];
+        }
 
-      if (ocrWords.length > 0 && canvas.width > 0 && canvas.height > 0) {
-        for (const w of ocrWords) {
-          const str = (w.text ?? '').trim();
-          if (!str) continue;
-          if (parts.length > 0) {
-            parts.push(' ');
-            cursor += 1;
+        const finalText = parts.length > 0 ? parts.join('') : rawText;
+        const pageIdx = updatedPages.findIndex((p) => p.pageNumber === pageNumber);
+        if (pageIdx !== -1 && finalText.length > 0) {
+          updatedPages[pageIdx] = { pageNumber, text: finalText };
+          updatedGeometry.set(pageNumber, { fullText: finalText, boxes, spans });
+          if (persistedBoxes.length > 0) {
+            updatedOcrBoxes[pageNumber] = persistedBoxes;
           }
-          const boxIndex = boxes.length;
-          boxes.push({
-            str,
-            bold: false,
-            xRatio: Math.max(0, Math.min(1, w.bbox.x0 / canvas.width)),
-            yRatio: Math.max(0, Math.min(1, w.bbox.y0 / canvas.height)),
-            wRatio: Math.max(0, Math.min(1, (w.bbox.x1 - w.bbox.x0) / canvas.width)),
-            hRatio: Math.max(0, Math.min(1, (w.bbox.y1 - w.bbox.y0) / canvas.height)),
-          });
-          spans.push({ start: cursor, end: cursor + str.length, boxIndex });
-          parts.push(str);
-          cursor += str.length;
+        }
+      } finally {
+        // Release GPU/canvas backing store and pdfjs page resources promptly
+        canvas.width = 0;
+        canvas.height = 0;
+        if (typeof pdfPage.cleanup === 'function') {
+          pdfPage.cleanup();
         }
       }
-
-      const finalText = parts.length > 0 ? parts.join('') : rawText;
-      const pageIdx = updatedPages.findIndex((p) => p.pageNumber === pageNumber);
-      if (pageIdx !== -1 && finalText.length > 0) {
-        updatedPages[pageIdx] = { pageNumber, text: finalText };
-        updatedGeometry.set(pageNumber, { fullText: finalText, boxes, spans });
-      }
     }
+  } catch (err) {
+    workerBroken = true;
+    throw err;
   } finally {
-    await worker.terminate().catch(() => {});
+    releaseOcrWorker(workerBroken || Boolean(options?.signal?.aborted));
   }
 
   return {
@@ -375,6 +571,7 @@ export async function runOcrOnPdfRecord(
       pages: updatedPages,
       scannedPages: [],
       ocrCompleted: true,
+      ocrWordBoxesByPage: Object.keys(updatedOcrBoxes).length > 0 ? updatedOcrBoxes : undefined,
     },
     updatedGeometry,
   };

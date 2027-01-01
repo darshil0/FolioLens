@@ -7,13 +7,15 @@ import {
   parseTagsInput,
 } from './pageRangeUtils.ts';
 
-test('parsePageRange handles empty, single pages, ranges, duplicates, and clamping', () => {
-  assert.deepEqual(parsePageRange('', 10), { pages: null, error: null });
-  assert.deepEqual(parsePageRange('1-3, 5, 2, 9-20', 10), {
-    pages: [1, 2, 3, 5, 9, 10],
-    error: null,
-  });
+test('parsePageRange handles empty, single pages, overlapping ranges, negative, huge ranges, and capping note', () => {
+  assert.deepEqual(parsePageRange('', 10), { pages: null, error: null, note: null });
+  const capped = parsePageRange('1-3, 2-5, 9-20', 10);
+  assert.deepEqual(capped.pages, [1, 2, 3, 4, 5, 9, 10]);
+  assert.equal(capped.error, null);
+  assert.ok(capped.note && capped.note.includes('10'));
   assert.ok(parsePageRange('0', 10).error);
+  assert.ok(parsePageRange('-2', 10).error);
+  assert.ok(parsePageRange('1-99999999999999999999', 10).error);
   assert.ok(parsePageRange('7-3', 10).error);
   assert.ok(parsePageRange('15', 10).error);
   assert.ok(parsePageRange('abc', 10).error);

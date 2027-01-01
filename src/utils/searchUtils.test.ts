@@ -116,12 +116,17 @@ test('filterMatches filters by score, file, and whitespace-normalized inline ter
   assert.equal(buildMatchLabel(40), 'Partial');
 });
 
-test('sanitizeCsvCell neutralizes spreadsheet formulas including leading whitespace', () => {
+test('sanitizeCsvCell neutralizes spreadsheet formulas including leading whitespace and control chars', () => {
   assert.equal(sanitizeCsvCell('=SUM(A1:A2)'), "'=SUM(A1:A2)");
   assert.equal(sanitizeCsvCell('  =SUM(A1:A2)'), "'  =SUM(A1:A2)");
   assert.equal(sanitizeCsvCell('+cmd|calc'), "'+cmd|calc");
   assert.equal(sanitizeCsvCell('Hello, "world"'), '"Hello, ""world"""');
   assert.equal(sanitizeCsvCell('-5% change'), "'-5% change");
+  assert.equal(sanitizeCsvCell('@HYPERLINK("http://x")'), '"\'@HYPERLINK(""http://x"")"');
+  assert.equal(sanitizeCsvCell('|calc'), "'|calc");
+  assert.equal(sanitizeCsvCell('\t=1+1'), "'\t=1+1");
+  assert.equal(sanitizeCsvCell('\r=1+1'), "\"'\r=1+1\"");
+  assert.equal(sanitizeCsvCell('\v=1+1'), "'\v=1+1");
 });
 
 test('matchesToCsv outputs header row and all match rows safely', () => {
@@ -140,22 +145,36 @@ test('matchesToCsv outputs header row and all match rows safely', () => {
   assert.ok(answerLines[1].includes("'=30 days after termination."));
 });
 
-test('findInstantLocalMatches finds exact phrase and keyword matches across line breaks', () => {
+test('findInstantLocalMatches finds phrases across line breaks, hyphenation, ligatures, and handles regex metacharacters safely', () => {
   const docs = [
     {
       id: 'd1',
       name: 'Handbook.pdf',
       pages: [
-        { pageNumber: 1, text: 'Welcome to the company guide.' },
-        { pageNumber: 2, text: 'Employees receive 20 paid\nvacation days every year.' },
+        { pageNumber: 1, text: 'Welcome to the ﬁnal guide with special fee ($100+ [USD]?).' },
+        { pageNumber: 2, text: 'Employees receive 20 paid\nvaca-\ntion days every year.' },
       ],
+    },
+    {
+      id: 'd2',
+      name: 'Empty.pdf',
+      pages: [{ pageNumber: 1, text: '   ' }],
     },
   ];
   const hits = findInstantLocalMatches(docs, 'vacation days');
   assert.equal(hits.length, 1);
   assert.equal(hits[0].pageNumber, 2);
-  assert.ok(hits[0].hitCount >= 2);
-  assert.match(hits[0].preview, /paid vacation days/);
+  assert.ok(hits[0].hitCount >= 1);
+
+  const ligatureHits = findInstantLocalMatches(docs, 'final guide');
+  assert.equal(ligatureHits.length, 1);
+  assert.equal(ligatureHits[0].pageNumber, 1);
+
+  const regexHits = findInstantLocalMatches(docs, '($100+ [USD]?)');
+  assert.equal(regexHits.length, 1);
+  assert.equal(regexHits[0].pageNumber, 1);
+
+  assert.deepEqual(findInstantLocalMatches(docs, ''), []);
 });
 
 test('parseRecentSearches sanitizes corrupted match items and addRecentSearch deduplicates', () => {
@@ -222,9 +241,37 @@ test('selectRelevantPagesForContext prioritizes matching pages when budget is ex
   assert.equal(selected.documents[0].pages[0].pageNumber, 2);
 });
 
-test('validateSearchResponsePayload clamps page numbers and drops invalid docs', () => {
-  const docs = [{ id: 'doc-1', name: 'Policy.pdf', pageCount: 4 }];
-  const parsed = validateSearchResponsePayload(
+test('selectRelevantPagesForContext flags clipped pages and samples evenly on vague queries', () => {
+  const clipped = selectRelevantPagesForContext(
+    [{ id: 'c1', name: 'LongPage.pdf', pageCount: 1, pages: [{ pageNumber: 1, text: 'x'.repeat(200) }] }],
+    'x',
+    1000,
+    50
+  );
+  assert.equal(clipped.truncated, true);
+
+  const manyPages = [
+    {
+      id: 'm1',
+      name: 'Manual.pdf',
+      pageCount: 10,
+      pages: Array.from({ length: 10 }, (_, i) => ({
+        pageNumber: i + 1,
+        text: `Chapter ${i + 1} content `.repeat(20),
+      })),
+    },
+  ];
+  const vague = selectRelevantPagesForContext(manyPages, 'zzzznomatch', 1200, 1000);
+  assert.equal(vague.truncated, true);
+  const pageNums = vague.documents[0].pages.map((p) => p.pageNumber);
+  assert.ok(pageNums.includes(1));
+  assert.ok(pageNums.includes(10));
+});
+
+test('validateSearchResponsePayload rejects out-of-range pages, verifies verbatim quotes, and disambiguates duplicate filenames', () => {
+  // Without pages: out-of-range page must be discarded, NOT silently clamped to 4
+  const metaOnlyDocs = [{ id: 'doc-1', name: 'Policy.pdf', pageCount: 4 }];
+  const discarded = validateSearchResponsePayload(
     [
       {
         fileId: 'doc-1',
@@ -233,7 +280,7 @@ test('validateSearchResponsePayload clamps page numbers and drops invalid docs',
         relevanceScore: 140,
         snippet: 'Exact quote here.',
         matchedPhrase: 'Exact quote',
-        reason: 'Matches directly.',
+        reason: 'Out of range.',
       },
       {
         fileId: 'unknown',
@@ -244,11 +291,93 @@ test('validateSearchResponsePayload clamps page numbers and drops invalid docs',
         reason: 'Unknown file.',
       },
     ],
-    docs
+    metaOnlyDocs
   );
-  assert.equal(parsed.length, 1);
-  assert.equal(parsed[0].pageNumber, 4);
-  assert.equal(parsed[0].relevanceScore, 100);
+  assert.equal(discarded.length, 0);
+
+  // With pages: verify verbatim, repair unique cross-page match, clear unverified matchedPhrase, drop hallucination
+  const fullDocs = [
+    {
+      id: 'doc-1',
+      name: 'Policy.pdf',
+      pageCount: 3,
+      pages: [
+        { pageNumber: 1, text: 'General introduction.' },
+        { pageNumber: 2, text: 'Customer data is retained for 30 days after termination.' },
+        { pageNumber: 3, text: 'All backups purge within 90 days.' },
+      ],
+    },
+    {
+      id: 'doc-2',
+      name: 'Policy.pdf', // duplicate filename!
+      pageCount: 1,
+      pages: [{ pageNumber: 1, text: 'Duplicate file body.' }],
+    },
+  ];
+
+  const verified = validateSearchResponsePayload(
+    [
+      {
+        fileId: 'doc-1',
+        fileName: 'Policy.pdf',
+        pageNumber: 2,
+        relevanceScore: 140,
+        snippet: 'Customer data is retained for 30 days after termination.',
+        matchedPhrase: 'nonexistent highlight phrase',
+        reason: 'Valid snippet with bad phrase.',
+      },
+      {
+        fileId: 'doc-1',
+        fileName: 'Policy.pdf',
+        pageNumber: 99,
+        relevanceScore: 88,
+        snippet: 'All backups purge within 90 days.',
+        matchedPhrase: 'purge within 90 days',
+        reason: 'Unique cross-page repair.',
+      },
+      {
+        fileId: 'doc-1',
+        fileName: 'Policy.pdf',
+        pageNumber: 1,
+        relevanceScore: 95,
+        snippet: 'Hallucinated sentence never in the PDF.',
+        matchedPhrase: 'never in the PDF',
+        reason: 'Should be dropped.',
+      },
+      {
+        // Missing fileId with ambiguous duplicate filename -> must be dropped
+        fileId: '',
+        fileName: 'Policy.pdf',
+        pageNumber: 1,
+        relevanceScore: 90,
+        snippet: 'Duplicate file body.',
+        reason: 'Ambiguous filename.',
+      },
+    ],
+    fullDocs
+  );
+  assert.equal(verified.length, 2);
+  assert.equal(verified[0].pageNumber, 2);
+  assert.equal(verified[0].relevanceScore, 100);
+  assert.equal(verified[0].matchedPhrase, '');
+  assert.equal(verified[1].pageNumber, 3);
+  assert.equal(verified[1].matchedPhrase, 'purge within 90 days');
+});
+
+test('addRecentSearch caps history consistently at 12 entries', () => {
+  let list: ReturnType<typeof parseRecentSearches> = [];
+  for (let i = 0; i < 18; i += 1) {
+    list = addRecentSearch(list, {
+      id: `h-${i}`,
+      query: `question ${i}`,
+      timestamp: i,
+      docNames: ['Doc.pdf'],
+      matchCount: 0,
+      topScore: null,
+      matches: [],
+    });
+  }
+  assert.equal(list.length, 12);
 });
 
 test('formatFileSize formats bytes cleanly without 1024.0 KB rounding glitch', () => {
@@ -257,3 +386,40 @@ test('formatFileSize formats bytes cleanly without 1024.0 KB rounding glitch', (
   assert.equal(formatFileSize(1024 * 1024 - 10), '1.0 MB');
   assert.equal(formatFileSize(3 * 1024 * 1024), '3.0 MB');
 });
+
+test('selectRelevantPagesForContext ranks rare IDF terms above frequent boilerplate and enforces token budget', () => {
+  const idfDocs = [
+    {
+      id: 'd-idf',
+      name: 'Contract.pdf',
+      pageCount: 4,
+      pages: [
+        { pageNumber: 1, text: 'agreement agreement agreement agreement agreement '.repeat(6) },
+        { pageNumber: 2, text: 'agreement standard policy notes '.repeat(6) },
+        { pageNumber: 3, text: 'agreement arbitration indemnification clause '.repeat(6) },
+        { pageNumber: 4, text: 'agreement summary closing notes '.repeat(6) },
+      ],
+    },
+  ];
+  const ranked = selectRelevantPagesForContext(idfDocs, 'agreement indemnification', 300, 1000);
+  assert.equal(ranked.truncated, true);
+  assert.equal(ranked.documents[0].pages[0].pageNumber, 3);
+
+  const cjkDocs = [
+    {
+      id: 'd-cjk',
+      name: 'JP.pdf',
+      pageCount: 2,
+      pages: [
+        { pageNumber: 1, text: '契約条件および個人情報保護方針について'.repeat(6) },
+        { pageNumber: 2, text: 'データ保持期間および削除手順について'.repeat(6) },
+      ],
+    },
+  ];
+  // Fits in chars (1000) but exceeds the tight token budget (120)
+  const tokenCapped = selectRelevantPagesForContext(cjkDocs, '保持期間', 1000, 1000, 120);
+  assert.equal(tokenCapped.truncated, true);
+  assert.equal(tokenCapped.documents[0].pages.length, 1);
+  assert.equal(tokenCapped.documents[0].pages[0].pageNumber, 2);
+});
+

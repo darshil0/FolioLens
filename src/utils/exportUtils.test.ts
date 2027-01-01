@@ -12,13 +12,14 @@ import {
 } from './exportUtils.ts';
 import { parseAnswerSegments, remapAnswerCitations } from './searchUtils.ts';
 
-test('remapAnswerCitations remaps sorted citation numbers and strips invalid refs', () => {
+test('remapAnswerCitations remaps sorted citation numbers, strips invalid refs, and deduplicates clusters', () => {
   const map = new Map<number, number>([
     [1, 2],
     [3, 1],
+    [4, 1],
   ]);
   const remapped = remapAnswerCitations(
-    'Data is deleted in 30 days [3] and encrypted with AES-256 [1, 2].',
+    'Data is deleted in 30 days [3][4] and encrypted with AES-256 [1, 2].',
     map
   );
   assert.equal(remapped, 'Data is deleted in 30 days [1] and encrypted with AES-256 [2].');
@@ -52,7 +53,8 @@ test('formatSummaryAsMarkdown and buildSummaryPrintHtml escape unsafe HTML', () 
   };
 
   const md = formatSummaryAsMarkdown(summary);
-  assert.match(md, /# Executive Summary: Acme <Policy>\.pdf/);
+  assert.match(md, /# Executive Summary: Acme \\<Policy\\>\.pdf/);
+  assert.match(md, /\\<script\\>alert\(1\)\\<\\\/script\\>|\\<script\\>alert\(1\)\\<\/script\\>/);
   assert.match(md, /\*\(p\. 3\)\*/);
 
   const html = buildSummaryPrintHtml(summary);
@@ -82,7 +84,7 @@ test('formatBookmarksAsMarkdown and slugifyFilename work reliably', () => {
     },
   ];
   const md = formatBookmarksAsMarkdown(bm);
-  assert.match(md, /Security_Policy\.pdf \(p\. 4\)/);
+  assert.match(md, /Security\\_Policy\.pdf \(p\. 4\)/);
   assert.match(md, /> Notify within 72 hours\./);
   assert.match(md, /\*\*Tags:\*\* Legal, SLA/);
   assert.ok(buildBookmarksPrintHtml(bm).includes('Legal, SLA'));
@@ -119,7 +121,7 @@ test('formatSearchResultsAsMarkdown and formatComparisonAsMarkdown include direc
         topic: 'Notification window',
         severity: 'conflict',
         explanation: 'A uses 24 hours; B uses 72 hours.',
-        leftQuote: 'Notify in 24 hours.',
+        leftQuote: '# Injected heading\nNotify in 24 hours.',
         leftPage: 2,
         rightQuote: 'Notify in 72 hours.',
         rightPage: 4,
@@ -137,4 +139,5 @@ test('formatSearchResultsAsMarkdown and formatComparisonAsMarkdown include direc
   });
   assert.match(compMd, /\[CONFLICT\] Notification window/);
   assert.match(compMd, /Missing from A\.pdf/);
+  assert.match(compMd, /> \\# Injected heading/);
 });

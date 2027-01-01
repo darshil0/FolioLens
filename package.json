@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/searchUtils.test.ts src/utils/summaryUtils.test.ts src/utils/compareUtils.test.ts src/utils/exportUtils.test.ts src/utils/pageRangeUtils.test.ts"
+    "test": "tsx --test src/utils/textIntegrity.test.ts src/utils/searchUtils.test.ts src/utils/summaryUtils.test.ts src/utils/compareUtils.test.ts src/utils/exportUtils.test.ts src/utils/pageRangeUtils.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

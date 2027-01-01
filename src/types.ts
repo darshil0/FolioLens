@@ -1,7 +1,15 @@
-/** Page numbers throughout the app are 1-based. */
+/** Page numbers throughout the app are 1-based physical PDF page indexes. */
 export interface PdfPageText {
   pageNumber: number;
   text: string;
+}
+
+export interface PersistedOcrWordBox {
+  str: string;
+  xRatio: number;
+  yRatio: number;
+  wRatio: number;
+  hRatio: number;
 }
 
 export interface PdfDocumentMeta {
@@ -14,12 +22,15 @@ export interface PdfDocumentMeta {
   pages: PdfPageText[];
   scannedPages?: number[];
   ocrCompleted?: boolean;
+  /** Lightweight normalized word boxes for OCR'd pages so highlights survive browser refresh. */
+  ocrWordBoxesByPage?: Record<number, PersistedOcrWordBox[]>;
 }
 
 export interface SearchMatch {
   id: string;
   fileId: string;
   fileName: string;
+  /** 1-based physical PDF page index. */
   pageNumber: number;
   /** 0 to 100. */
   relevanceScore: number;
@@ -42,7 +53,7 @@ export interface SearchHistoryEntry {
   docNames: string[];
   matchCount: number;
   topScore: number | null;
-  /** Persisted to localStorage; consider capping stored matches to limit quota use. */
+  /** Persisted to localStorage; capped at 12 matches per entry to protect quota. */
   matches: SearchMatch[];
   answer?: string;
 }
@@ -79,6 +90,9 @@ export interface SearchApiRequest {
   query: string;
   documents: SearchApiDocumentPayload[];
   maxResults?: number;
+  /** Optional metadata when client pre-budgets large multi-PDF payloads under the JSON cap. */
+  clientTotalPages?: number;
+  clientTruncated?: boolean;
 }
 
 export interface SearchApiSuccessResponse {
@@ -89,6 +103,7 @@ export interface SearchApiSuccessResponse {
   totalPages: number;
   truncated: boolean;
   model: string;
+  droppedUnverifiedCount?: number;
 }
 
 export type ApiErrorCode =
@@ -100,7 +115,7 @@ export type ApiErrorCode =
   | 'MODEL_ERROR'
   | 'INTERNAL_ERROR';
 
-/** Shared by the search and summarize endpoints. */
+/** Shared by the search, summarize, and compare endpoints. */
 export interface ApiErrorResponse {
   code: ApiErrorCode;
   error: string;
@@ -133,7 +148,7 @@ export interface ViewerOccurrence {
 
 export interface SummaryItem {
   text: string;
-  /** 1-based page, or null when the model gave no page reference. */
+  /** 1-based physical page index, or null when unreferenced or unverified. */
   pageNumber: number | null;
 }
 
@@ -154,6 +169,8 @@ export interface DocumentSummary {
 
 export interface SummarizeApiRequest {
   document: SearchApiDocumentPayload;
+  clientTotalPages?: number;
+  clientTruncated?: boolean;
 }
 
 export interface SummarizeApiSuccessResponse {
@@ -197,6 +214,9 @@ export interface CompareApiRequest {
   leftDocument: SearchApiDocumentPayload;
   rightDocument: SearchApiDocumentPayload;
   focusQuery?: string;
+  clientLeftTotalPages?: number;
+  clientRightTotalPages?: number;
+  clientTruncated?: boolean;
 }
 
 export interface CompareApiSuccessResponse {

@@ -13,6 +13,7 @@ import {
   sanitizeCsvCell,
   tokenizeQuery,
 } from './searchUtils.ts';
+import { estimateTokenCount, verifyQuoteAgainstPages } from './textIntegrity.ts';
 
 export interface PartitionedComparisonMatches {
   leftMatches: SearchMatch[];
@@ -117,6 +118,30 @@ export function findMatchingPagesForTerm(
   return hits;
 }
 
+/**
+ * Counts all occurrences of `rawQuery` across every page of `doc` (unlike the
+ * capped jump-strip list) so L:X / R:Y counters never undercount long PDFs.
+ */
+export function countTotalOccurrencesInDoc(
+  doc: PdfDocumentMeta | null,
+  rawQuery: string
+): number {
+  if (!doc) return 0;
+  const needle = normalizeForSearch(rawQuery);
+  if (needle.length < 2) return 0;
+  let total = 0;
+  for (const page of doc.pages) {
+    const { normalized } = buildNormalizedIndexMap(page.text);
+    if (!normalized) continue;
+    let idx = normalized.indexOf(needle);
+    while (idx !== -1) {
+      total += 1;
+      idx = normalized.indexOf(needle, idx + Math.max(1, needle.length));
+    }
+  }
+  return total;
+}
+
 export function comparisonToCsv(
   leftDocName: string,
   rightDocName: string,
@@ -174,46 +199,85 @@ export interface ComparisonBudgetResult {
   truncated: boolean;
 }
 
-function samplePagesEvenly(pages: PdfPageText[], maxChars: number, maxCharsPerPage: number): {
+function samplePagesEvenly(
+  pages: PdfPageText[],
+  maxChars: number,
+  maxCharsPerPage: number,
+  maxTokens = Math.ceil(maxChars / 3.5)
+): {
   pages: PdfPageText[];
   truncated: boolean;
 } {
+  let clippedAnyPage = false;
   const nonEmpty = pages
     .filter((p) => p.text.trim().length > 0)
-    .map((p) => ({
-      pageNumber: p.pageNumber,
-      text: p.text.slice(0, maxCharsPerPage),
-    }));
+    .map((p) => {
+      if (p.text.length > maxCharsPerPage) clippedAnyPage = true;
+      const text = p.text.slice(0, maxCharsPerPage);
+      return {
+        pageNumber: p.pageNumber,
+        text,
+        estTokens: estimateTokenCount(text),
+      };
+    });
 
   const totalChars = nonEmpty.reduce((sum, p) => sum + p.text.length, 0);
-  if (totalChars <= maxChars) {
-    return { pages: nonEmpty, truncated: false };
+  const totalTokens = nonEmpty.reduce((sum, p) => sum + p.estTokens, 0);
+  if (totalChars <= maxChars && totalTokens <= maxTokens) {
+    return {
+      pages: nonEmpty.map(({ pageNumber, text }) => ({ pageNumber, text })),
+      truncated: clippedAnyPage,
+    };
   }
 
-  const picked: PdfPageText[] = [];
-  let used = 0;
-  // Always prioritize opening and closing pages first, then spread across the middle.
-  const orderedIndices: number[] = [];
-  if (nonEmpty.length > 0) orderedIndices.push(0);
-  if (nonEmpty.length > 1) orderedIndices.push(nonEmpty.length - 1);
-  const step = Math.max(1, Math.floor(nonEmpty.length / 8));
-  for (let i = 1; i < nonEmpty.length - 1; i += step) {
-    orderedIndices.push(i);
-  }
-  for (let i = 1; i < nonEmpty.length - 1; i += 1) {
-    if (!orderedIndices.includes(i)) orderedIndices.push(i);
-  }
+  const pickedIndices = new Set<number>();
+  let usedChars = 0;
+  let usedTokens = 0;
 
-  for (const idx of orderedIndices) {
-    const candidate = nonEmpty[idx];
-    if (used + candidate.text.length <= maxChars || picked.length === 0) {
-      picked.push(candidate);
-      used += candidate.text.length;
+  const tryPick = (index: number) => {
+    if (index < 0 || index >= nonEmpty.length || pickedIndices.has(index)) return;
+    const item = nonEmpty[index];
+    if (
+      (usedChars + item.text.length <= maxChars && usedTokens + item.estTokens <= maxTokens) ||
+      pickedIndices.size === 0
+    ) {
+      pickedIndices.add(index);
+      usedChars += item.text.length;
+      usedTokens += item.estTokens;
     }
-    if (used >= maxChars) break;
+  };
+
+  // Always keep opening and closing readable pages first, then evenly sample interior
+  tryPick(0);
+  if (nonEmpty.length > 1) tryPick(nonEmpty.length - 1);
+
+  const interiorCount = nonEmpty.length - 2;
+  if (interiorCount > 0 && usedChars < maxChars && usedTokens < maxTokens) {
+    const avgChars = Math.max(1, totalChars / nonEmpty.length);
+    const avgTokens = Math.max(1, totalTokens / nonEmpty.length);
+    const estSlots = Math.max(
+      1,
+      Math.min(
+        Math.floor((maxChars - usedChars) / avgChars),
+        Math.floor((maxTokens - usedTokens) / avgTokens)
+      )
+    );
+    const step = Math.max(1, interiorCount / estSlots);
+
+    for (let k = 0; k < estSlots && usedChars < maxChars && usedTokens < maxTokens; k += 1) {
+      const idx = 1 + Math.min(interiorCount - 1, Math.floor((k + 0.5) * step));
+      tryPick(idx);
+    }
+
+    for (let i = 1; i < nonEmpty.length - 1 && usedChars < maxChars && usedTokens < maxTokens; i += 1) {
+      tryPick(i);
+    }
   }
 
-  picked.sort((a, b) => a.pageNumber - b.pageNumber);
+  const picked = Array.from(pickedIndices)
+    .sort((a, b) => a - b)
+    .map((i) => ({ pageNumber: nonEmpty[i].pageNumber, text: nonEmpty[i].text }));
+
   return { pages: picked, truncated: true };
 }
 
@@ -240,8 +304,9 @@ export function selectPagesForComparison(
 
 function normalizePageRef(value: unknown, maxPage: number): number | null {
   const num = Number(value);
-  if (!Number.isFinite(num) || num <= 0) return null;
-  return Math.max(1, Math.min(Math.max(1, maxPage), Math.round(num)));
+  // Reject invalid or out-of-range page numbers instead of clamping silently.
+  if (!Number.isInteger(num) || num <= 0 || num > Math.max(1, maxPage)) return null;
+  return num;
 }
 
 function normalizeSeverity(value: unknown): ComparisonDiffSeverity {
@@ -267,9 +332,11 @@ export interface ComparisonValidationMeta {
   leftDocumentId: string;
   leftDocumentName: string;
   leftPageCount: number;
+  leftPages?: PdfPageText[];
   rightDocumentId: string;
   rightDocumentName: string;
   rightPageCount: number;
+  rightPages?: PdfPageText[];
   focusQuery: string;
   leftPagesAnalyzed: number;
   leftTotalPages: number;
@@ -299,15 +366,47 @@ export function validateComparisonDiffPayload(
     const explanation = typeof r.explanation === 'string' ? r.explanation.trim().slice(0, 700) : '';
     if (!topic && !explanation) return;
 
+    let leftQuote = typeof r.leftQuote === 'string' ? r.leftQuote.trim().slice(0, 500) : '';
+    let leftPage = normalizePageRef(r.leftPage, meta.leftPageCount);
+    let rightQuote = typeof r.rightQuote === 'string' ? r.rightQuote.trim().slice(0, 500) : '';
+    let rightPage = normalizePageRef(r.rightPage, meta.rightPageCount);
+
+    // Enforce verbatim quote guarantee when submitted page texts are available
+    if (meta.leftPages && meta.leftPages.length > 0 && leftQuote) {
+      const check = verifyQuoteAgainstPages(meta.leftPages, leftPage, leftQuote);
+      if (check.verified && check.pageNumber !== null) {
+        leftQuote = check.text.slice(0, 500);
+        leftPage = check.pageNumber;
+      } else {
+        leftQuote = '';
+        leftPage = null;
+      }
+    } else if (meta.leftPages && leftPage !== null && !meta.leftPages.some((p) => p.pageNumber === leftPage)) {
+      leftPage = null;
+    }
+
+    if (meta.rightPages && meta.rightPages.length > 0 && rightQuote) {
+      const check = verifyQuoteAgainstPages(meta.rightPages, rightPage, rightQuote);
+      if (check.verified && check.pageNumber !== null) {
+        rightQuote = check.text.slice(0, 500);
+        rightPage = check.pageNumber;
+      } else {
+        rightQuote = '';
+        rightPage = null;
+      }
+    } else if (meta.rightPages && rightPage !== null && !meta.rightPages.some((p) => p.pageNumber === rightPage)) {
+      rightPage = null;
+    }
+
     findings.push({
       id: `diff-${idx}-${normalizeSeverity(r.severity)}`,
       topic: topic || `Clause ${idx + 1}`,
       severity: normalizeSeverity(r.severity),
       explanation: explanation || 'Difference identified between the two documents.',
-      leftQuote: typeof r.leftQuote === 'string' ? r.leftQuote.trim().slice(0, 500) : '',
-      leftPage: normalizePageRef(r.leftPage, meta.leftPageCount),
-      rightQuote: typeof r.rightQuote === 'string' ? r.rightQuote.trim().slice(0, 500) : '',
-      rightPage: normalizePageRef(r.rightPage, meta.rightPageCount),
+      leftQuote,
+      leftPage,
+      rightQuote,
+      rightPage,
     });
   });
 

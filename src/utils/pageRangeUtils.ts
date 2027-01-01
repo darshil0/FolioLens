@@ -1,28 +1,38 @@
 import type { PdfDocumentMeta } from '../types';
 
 export interface ParsedPageRange {
-  /** Sorted unique 1-based page numbers, or null when input is empty (meaning all pages). */
+  /** Sorted unique 1-based physical page numbers, or null when input is empty (meaning all pages). */
   pages: number[] | null;
   error: string | null;
+  /** Optional non-blocking notice (e.g., upper bound exceeded document length). */
+  note?: string | null;
 }
 
 /**
  * Parses human-entered page ranges like "1-5, 8, 12-15" into sorted unique
- * 1-based page numbers bounded by `maxPage`. Returns `pages: null` when blank.
+ * 1-based physical page numbers bounded by `maxPage`. Returns `pages: null` when blank.
  */
 export function parsePageRange(input: string, maxPage: number): ParsedPageRange {
   const trimmed = input.trim();
-  if (!trimmed) return { pages: null, error: null };
+  if (!trimmed) return { pages: null, error: null, note: null };
 
   const safeMax = Math.max(1, Math.floor(maxPage));
   const parts = trimmed.split(/[\s,;]+/).filter(Boolean);
   const selected = new Set<number>();
+  let cappedUpperBound = false;
 
   for (const part of parts) {
+    if (/^-\d+$/.test(part) || /^-\d+-/.test(part)) {
+      return { pages: null, error: 'Page numbers must be 1 or higher.' };
+    }
+
     const rangeMatch = part.match(/^(\d+)-(\d+)$/);
     if (rangeMatch) {
       const start = Number.parseInt(rangeMatch[1], 10);
       const end = Number.parseInt(rangeMatch[2], 10);
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
+        return { pages: null, error: `Range "${part}" is too large.` };
+      }
       if (start < 1 || end < 1) {
         return { pages: null, error: 'Page numbers must start at 1.' };
       }
@@ -35,6 +45,9 @@ export function parsePageRange(input: string, maxPage: number): ParsedPageRange 
           error: `Page ${start} exceeds the ${safeMax}-page limit.`,
         };
       }
+      if (end > safeMax) {
+        cappedUpperBound = true;
+      }
       const clampedEnd = Math.min(end, safeMax);
       for (let p = start; p <= clampedEnd; p += 1) {
         selected.add(p);
@@ -44,6 +57,9 @@ export function parsePageRange(input: string, maxPage: number): ParsedPageRange 
 
     if (/^\d+$/.test(part)) {
       const pageNum = Number.parseInt(part, 10);
+      if (!Number.isSafeInteger(pageNum)) {
+        return { pages: null, error: `Page "${part}" is too large.` };
+      }
       if (pageNum < 1) {
         return { pages: null, error: 'Page numbers must start at 1.' };
       }
@@ -70,6 +86,7 @@ export function parsePageRange(input: string, maxPage: number): ParsedPageRange 
   return {
     pages: Array.from(selected).sort((a, b) => a - b),
     error: null,
+    note: cappedUpperBound ? `Capped to the ${safeMax} available pages.` : null,
   };
 }
 

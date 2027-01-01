@@ -47,6 +47,9 @@ function openDb(): Promise<IDBDatabase> {
         db.close();
         dbPromise = null;
       };
+      db.onclose = () => {
+        dbPromise = null;
+      };
       resolve(db);
     };
 
@@ -74,8 +77,8 @@ function waitForTransaction(tx: IDBTransaction): Promise<void> {
   });
 }
 
-export async function saveStoredDocument(record: StoredDocumentRecord): Promise<void> {
-  if (!isIndexedDbAvailable()) return;
+export async function saveStoredDocument(record: StoredDocumentRecord): Promise<boolean> {
+  if (!isIndexedDbAvailable()) return false;
   try {
     const db = await openDb();
     const tx = db.transaction(STORE_DOCUMENTS, 'readwrite');
@@ -85,13 +88,14 @@ export async function saveStoredDocument(record: StoredDocumentRecord): Promise<
       rawBytes: record.rawBytes.slice(0),
     });
     await waitForTransaction(tx);
+    return true;
   } catch {
-    // Gracefully continue in memory if storage quota is full or blocked
+    return false;
   }
 }
 
-export async function updateStoredDocumentMeta(meta: PdfDocumentMeta): Promise<void> {
-  if (!isIndexedDbAvailable()) return;
+export async function updateStoredDocumentMeta(meta: PdfDocumentMeta): Promise<boolean> {
+  if (!isIndexedDbAvailable()) return false;
   try {
     const db = await openDb();
     const tx = db.transaction(STORE_DOCUMENTS, 'readwrite');
@@ -107,8 +111,9 @@ export async function updateStoredDocumentMeta(meta: PdfDocumentMeta): Promise<v
       });
     }
     await waitForTransaction(tx);
+    return true;
   } catch {
-    // Ignore persistence errors so in-memory updates still work
+    return false;
   }
 }
 
@@ -128,28 +133,43 @@ export async function loadAllStoredDocuments(): Promise<StoredDocumentRecord[]> 
   }
 }
 
-export async function deleteStoredDocument(docId: string): Promise<void> {
-  if (!isIndexedDbAvailable()) return;
+export async function deleteStoredDocument(docId: string): Promise<boolean> {
+  if (!isIndexedDbAvailable()) return false;
   try {
     const db = await openDb();
     const tx = db.transaction([STORE_DOCUMENTS, STORE_SUMMARIES], 'readwrite');
     tx.objectStore(STORE_DOCUMENTS).delete(docId);
     tx.objectStore(STORE_SUMMARIES).delete(docId);
     await waitForTransaction(tx);
+    return true;
   } catch {
-    // Ignore teardown storage errors
+    return false;
   }
 }
 
-export async function saveStoredSummary(summary: DocumentSummary): Promise<void> {
-  if (!isIndexedDbAvailable()) return;
+export async function saveStoredSummary(summary: DocumentSummary): Promise<boolean> {
+  if (!isIndexedDbAvailable()) return false;
   try {
     const db = await openDb();
     const tx = db.transaction(STORE_SUMMARIES, 'readwrite');
     tx.objectStore(STORE_SUMMARIES).put(summary);
     await waitForTransaction(tx);
+    return true;
   } catch {
-    // Ignore storage quota errors
+    return false;
+  }
+}
+
+export async function deleteStoredSummary(docId: string): Promise<boolean> {
+  if (!isIndexedDbAvailable()) return false;
+  try {
+    const db = await openDb();
+    const tx = db.transaction(STORE_SUMMARIES, 'readwrite');
+    tx.objectStore(STORE_SUMMARIES).delete(docId);
+    await waitForTransaction(tx);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -173,39 +193,42 @@ export async function loadAllStoredSummaries(): Promise<Record<string, DocumentS
   }
 }
 
-export async function saveStoredBookmark(bookmark: BookmarkedPassage): Promise<void> {
-  if (!isIndexedDbAvailable()) return;
+export async function saveStoredBookmark(bookmark: BookmarkedPassage): Promise<boolean> {
+  if (!isIndexedDbAvailable()) return false;
   try {
     const db = await openDb();
     const tx = db.transaction(STORE_BOOKMARKS, 'readwrite');
     tx.objectStore(STORE_BOOKMARKS).put(bookmark);
     await waitForTransaction(tx);
+    return true;
   } catch {
-    // Ignore storage quota errors
+    return false;
   }
 }
 
-export async function deleteStoredBookmark(bookmarkId: string): Promise<void> {
-  if (!isIndexedDbAvailable()) return;
+export async function deleteStoredBookmark(bookmarkId: string): Promise<boolean> {
+  if (!isIndexedDbAvailable()) return false;
   try {
     const db = await openDb();
     const tx = db.transaction(STORE_BOOKMARKS, 'readwrite');
     tx.objectStore(STORE_BOOKMARKS).delete(bookmarkId);
     await waitForTransaction(tx);
+    return true;
   } catch {
-    // Ignore storage errors
+    return false;
   }
 }
 
-export async function clearStoredBookmarks(): Promise<void> {
-  if (!isIndexedDbAvailable()) return;
+export async function clearStoredBookmarks(): Promise<boolean> {
+  if (!isIndexedDbAvailable()) return false;
   try {
     const db = await openDb();
     const tx = db.transaction(STORE_BOOKMARKS, 'readwrite');
     tx.objectStore(STORE_BOOKMARKS).clear();
     await waitForTransaction(tx);
+    return true;
   } catch {
-    // Ignore storage errors
+    return false;
   }
 }
 

@@ -11,8 +11,8 @@ FolioLens is a web app for uploading one or more PDF files, asking plain-English
 * **Side-by-side document comparison & AI conflict analysis**: Switch to the **Compare** tab to inspect two PDFs simultaneously across three modes: **Side-by-side PDFs** (shared highlight term, live `L:X · R:Y` occurrence counts, clickable page-jump links, synchronized page stepping, quick swap, per-pane summaries), **Clauses & results** (integrated search, shared keywords, comparison CSV export), and **Conflicts & diffs** (`POST /api/compare` automatically detects contradictions, differences, aligned clauses, and omissions with severity filters, per-side page ranges, clickable quote links, and Markdown export).
 * **Executive document summaries**: Click **Summary** on any document in the sidebar or PDF viewer toolbar to generate a structured briefing (overview, up to 6 key takeaways, up to 6 key dates/limits/figures, and up to 5 obligations/risks) with clickable `p. N` links, copy-to-clipboard, Markdown export, print/save-as-PDF, regenerate, and per-document caching.
 * **Saved passages with editable notes & tags**: Bookmark passages from search results, add or edit notes and comma-separated tags saved locally in IndexedDB, filter bookmarks by tag, reopen citations directly in the viewer, and export saved passages (including notes and tags) as Markdown or a print-ready PDF report.
-* **Scanned PDF OCR**: Automatically detects pages with little selectable text and offers on-demand client-side OCR via lazily loaded `tesseract.js`.
-* **Live progress & cancel**: Shows elapsed time, current stage, and a **Cancel** control while running search, comparison, or summary requests.
+* **Scanned PDF OCR**: Automatically detects pages with little selectable text and offers on-demand client-side OCR via lazily loaded `tesseract.js` with a **Cancel** control, persisted word-box geometry for post-refresh highlights, and automatic invalidation of stale cached summaries/diffs.
+* **Live progress & cancel**: Shows elapsed time, current stage (with quiet screen-reader live region), and a **Cancel** control while running search, comparison, summary, or OCR requests. Server-side Gemini calls propagate client cancellation via `AbortSignal`.
 * **Fast built-in PDF viewer**: Powered by `pdfjs-dist` with DPR canvas scaling, a collapsible **Pages** thumbnail strip and PDF outline navigation drawer (with match counts per page), page jump input (`Enter` to jump, `Escape` to revert), zoom/fit-width controls, cross-line phrase search (`Find & highlight in PDF`), and CSS highlight overlays decoupled from canvas redraws.
 * **Review, sort, filter & exports**: Sort matches by relevance or page number (ascending/descending), filter by minimum relevance score, document, or inline keyword, and export search results (including the direct answer) as UTF-8 CSV (with spreadsheet formula-injection protection) or Markdown.
 * **Graceful missing-key behavior**: If `GEMINI_API_KEY` is not configured, the app loads cleanly with a clear notice pointing to **Settings > Secrets** while keeping PDF uploads, local browsing, instant keyword preview, OCR, comparison, and keyword highlighting usable.
@@ -20,8 +20,8 @@ FolioLens is a web app for uploading one or more PDF files, asking plain-English
 
 ## Prerequisites
 
-* Node.js 22+ (required for `import.meta.dirname` and running `server.ts`)
-* `@google/genai` `^2.4.0` (Interactions API `store: false` and structured JSON output support)
+* Node.js 22.18+ (required for `import.meta.dirname` and running `server.ts` directly with native TypeScript type-stripping; tested on Node `22.24.0`)
+* `@google/genai` `^2.4.0` (verified installed `2.32.0`, Interactions API `store: false`, structured JSON output, `signal`, and `timeout_ms`)
 * `GEMINI_API_KEY` in the server environment (or **Settings > Secrets** in AI Studio)
 
 ## Getting Started
@@ -57,8 +57,8 @@ FolioLens is a web app for uploading one or more PDF files, asking plain-English
 | `npm run dev` | Starts Express with Vite middleware in development mode (`tsx server.ts`). |
 | `npm run build` | Builds the frontend bundle into `dist/` via Vite. |
 | `npm start` | Starts the Express server in production (`node server.ts`, requires a Node runtime with TypeScript stripping/loader or `tsx server.ts`). |
-| `npm run lint` | Runs TypeScript type-checking (`tsc --noEmit`). |
-| `npm test` | Runs all unit test suites (`searchUtils`, `summaryUtils`, `compareUtils`, `exportUtils`, and `pageRangeUtils`) via `tsx --test`. |
+| `npm run lint` | Runs TypeScript type-checking (`tsc --noEmit` only; no ESLint config is included). |
+| `npm test` | Runs all 6 unit test suites (`textIntegrity`, `searchUtils`, `summaryUtils`, `compareUtils`, `exportUtils`, and `pageRangeUtils`) via `tsx --test`. |
 
 ## API Endpoints
 
@@ -115,6 +115,7 @@ Analyzes extracted page text from selected PDFs and returns a synthesized direct
   "pagesAnalyzed": 10,
   "totalPages": 10,
   "truncated": false,
+  "droppedUnverifiedCount": 0,
   "model": "gemini-helium"
 }
 ```
@@ -215,9 +216,12 @@ All errors return JSON with `{ "code": string, "error": string }`:
 | `400` | `INVALID_REQUEST` | Missing/invalid question, invalid document list, empty text, or malformed JSON. |
 | `401` / `403` | `INVALID_API_KEY` | Gemini API key invalid, unauthenticated (`401`), or lacking permission (`403`). |
 | `413` | `PAYLOAD_TOO_LARGE` | Request JSON exceeds the `6 MB` body limit. |
-| `429` | `RATE_LIMITED` | Gemini rate limit or quota reached. |
+| `429` | `RATE_LIMITED` | Gemini rate limit/quota reached, or server per-IP / concurrency limit triggered. |
 | `502` | `MODEL_ERROR` | Model error, unavailable model, or malformed output. |
 | `503` | `MISSING_API_KEY` | `GEMINI_API_KEY` is not set on the server. |
+| `504` | `MODEL_ERROR` | Model request timed out (`90s` server limit). |
+
+Every response includes an `X-Request-Id` header for correlating safe structured server logs (queries, PDF contents, and API keys are never logged).
 
 ## Project Structure
 
@@ -248,29 +252,34 @@ All errors return JSON with `{ "code": string, "error": string }`:
 │       ├── storage.ts              # IndexedDB persistence for documents, summaries, and bookmarks
 │       ├── pageRangeUtils.ts       # Page range parser, document filter, range formatter, and tag parser
 │       ├── pageRangeUtils.test.ts  # Unit tests for page range and tag helpers
+│       ├── textIntegrity.ts        # Canonical normalization, verbatim quote verification, prompt tag/attr sanitization
+│       ├── textIntegrity.test.ts   # Unit tests for normalization, verbatim repair/rejection, and prompt sanitization
 │       ├── searchUtils.ts          # Search, instant local preview, highlight, sort, filter, CSV, citation remap, validation
 │       ├── searchUtils.test.ts     # Unit tests for search helpers
 │       ├── summaryUtils.ts         # Summary page sampling, payload validation, and plain-text formatter
 │       ├── summaryUtils.test.ts    # Unit tests for summary helpers
-│       ├── compareUtils.ts         # Match grouping, shared terms, local hits, comparison CSV, AI diff budgeting/validation
+│       ├── compareUtils.ts         # Match grouping, shared terms, local hits, full counts, comparison CSV, AI diff validation
 │       ├── compareUtils.test.ts    # Unit tests for comparison helpers
-│       ├── exportUtils.ts          # Markdown formatters (summary/search/bookmarks/diff), download, CSP print report
+│       ├── exportUtils.ts          # Escaped Markdown formatters, download, CSP print report
 │       └── exportUtils.test.ts     # Unit tests for citation remapping and Markdown/print HTML helpers
 ```
 
 ## Architecture Notes
 
-* **Local PDF parsing & OCR**: PDFs are parsed in the browser via `pdfjs-dist` and optionally OCR'd via lazily loaded `tesseract.js`; no uploaded binaries are written to disk on the server.
-* **Client-side persistence**: IndexedDB stores uploaded PDF bytes, extracted page text, summaries, and bookmarks; `localStorage` stores up to 12 validated recent search entries.
-* **Large document budgeting**: Prompt caps are `180,000` chars (`12,000`/page) for search, `160,000` chars split evenly (`10,000`/page) for compare diffs, and `140,000` chars (`10,000`/page) for summaries. Users can also narrow search or comparison to specific page ranges (e.g. `1-5, 8`). `selectRelevantPagesForContext` ranks pages by query-term overlap; `selectPagesForSummary` and `selectPagesForComparison` evenly sample pages while retaining opening and closing readable pages. Very large multi-document payloads can still hit the `6 MB` Express JSON limit (`413 PAYLOAD_TOO_LARGE`) before character budgeting.
-* **Fast highlight rendering**: Cached page text geometry computes normalized cross-line offset maps and proportional glyph boxes in memory, rendering CSS overlays above the canvas without redraws.
-* **Exact-only match focus**: When `matchedPhrase` is present on the target page, only that passage is highlighted.
+* **Physical page numbering**: All page numbers, ranges, jump inputs, thumbnails, summaries, and citations use **1-based physical PDF page indexes** (not printed Roman-numeral or front-matter labels).
+* **Local PDF parsing & OCR**: PDFs are parsed in the browser via `pdfjs-dist` (with `page.cleanup()` in `finally` blocks) and optionally OCR'd via lazily loaded `tesseract.js` (with cancel support, canvas memory teardown, and persisted word boxes in IndexedDB); no uploaded binaries are written to disk on the server.
+* **Client-side persistence**: IndexedDB stores uploaded PDF bytes, extracted page text, OCR word boxes, summaries, and bookmarks (surfacing a warning if storage is full/restricted); `localStorage` stores up to 12 validated recent search entries.
+* **Large document budgeting**: Prompt caps are **character-based approximations** (`180,000` chars / `12,000` per page for search, `160,000` chars split evenly / `10,000` per page for compare diffs, and `140,000` chars / `10,000` per page for summaries — roughly ~35k–45k English tokens depending on script/density). Clients pre-budget requests using the same selectors before sending JSON to keep payloads well under the `6 MB` Express body cap while reporting original `clientTotalPages` / `clientTruncated`. `selectRelevantPagesForContext` ranks pages by query-term overlap (falling back to even sampling keeping first/last pages on vague queries); `selectPagesForSummary` and `selectPagesForComparison` sample proportionally while flagging `truncated: true` if any single page is clipped.
+* **Fast highlight rendering**: Cached page text geometry computes canonical cross-line offset maps (Unicode NFKC, ligatures, smart quotes/dashes, soft hyphens, line-break hyphenation) and rotated-aware bounding boxes in memory, rendering CSS overlays above the canvas without redraws. Note: proportional glyph slicing assumes LTR scripts; RTL or tightly kerned complex layouts may show slight horizontal offset.
+* **Exact-only match focus**: When `matchedPhrase` is verified verbatim on the target page, only that passage is highlighted.
 
 ## Safety & Privacy
 
 * `GEMINI_API_KEY` stays server-side; `/api/health` returns only a boolean flag.
-* Gemini requests set `store: false` to avoid server-side interaction retention.
-* Uploads enforce PDF checks, `50 MB` file size, non-empty text, password-protected PDF errors, and a `2,000`-page server cap.
-* Document IDs and names are sanitized before prompt insertion while preserving original display names in returned matches; returned matches and summaries are validated and page-clamped.
-* CSV export escapes RFC 4180 delimiters and prefixes formula triggers (`=`, `+`, `-`, `@`, `\t`, `\r`, including after leading whitespace) with `'`.
-* Highlights render via React elements (no `dangerouslySetInnerHTML`), print reports render inside a CSP-restricted `iframe.srcdoc` with HTML escaping, and stored `localStorage`/IndexedDB entries are validated on load.
+* Gemini requests set `store: false`, `timeout_ms: 90000`, and propagate client disconnect cancellation via `AbortSignal`.
+* Server protects AI endpoints with an in-memory per-IP sliding-window rate limiter (`30 req/min/IP`), an `8`-request concurrency cap, `X-Request-Id` headers, `Permissions-Policy`, and a production `Content-Security-Policy`.
+* Uploads enforce PDF checks, `50 MB` file size, non-empty text, password-protected PDF errors, and a `2,000`-page limit on both client and server.
+* Untrusted PDF text and filenames are wrapped in randomized per-request XML delimiter tags (`neutralizeDelimiterTag` + `sanitizePromptAttr`) with internal collision-proof document aliases (`doc_1`, `doc_2`) and explicit untrusted-data instructions in all system prompts.
+* Every returned search snippet, `matchedPhrase`, and comparison quote is **verified verbatim** against submitted page text (invalid/out-of-range page numbers are rejected or cleared to `null` rather than silently clamped; page repair happens only on a unique cross-page verbatim match). Search matches are sliced to `maxResults` before remapping inline `[n]` citations.
+* CSV export escapes RFC 4180 delimiters and prefixes formula triggers (`=`, `+`, `-`, `@`, `|`, `\t`, `\r`, `\v`, `\f`, including after leading whitespace) with `'`.
+* Markdown exports escape inline syntax characters and heading prefixes in blockquotes; highlights render via React elements (no `dangerouslySetInnerHTML`), print reports render inside a CSP-restricted `iframe.srcdoc` with HTML escaping, and stored `localStorage`/IndexedDB entries are validated on load.

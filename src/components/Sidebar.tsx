@@ -35,6 +35,7 @@ interface SidebarProps {
   onSelectAllSearchDocs: () => void;
   onSummarizeDocument: (docId: string) => void;
   onRunOcrDocument: (docId: string) => void;
+  onCancelOcr?: () => void;
   onRemoveDocument: (docId: string) => void;
   summarizingDocId?: string | null;
   summarizedDocIds?: Set<string>;
@@ -76,6 +77,7 @@ export function Sidebar({
   onSelectAllSearchDocs,
   onSummarizeDocument,
   onRunOcrDocument,
+  onCancelOcr,
   onRemoveDocument,
   summarizingDocId,
   summarizedDocIds,
@@ -304,22 +306,35 @@ export function Sidebar({
                       </button>
 
                       {(scannedCount > 0 || isOcrRunning) && (
-                        <button
-                          type="button"
-                          onClick={() => onRunOcrDocument(doc.id)}
-                          disabled={Boolean(ocrDocId)}
-                          aria-label={`Run text recognition on ${doc.name}`}
-                          title={isOcrRunning && ocrStatusText ? ocrStatusText : undefined}
-                          data-testid="sidebar-ocr-btn"
-                          className="inline-flex max-w-full items-center gap-1 rounded-sm text-xs font-medium text-amber-800 transition-colors hover:text-amber-950 hover:underline disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
-                        >
-                          <ScanText className="h-3 w-3 shrink-0" aria-hidden="true" />
-                          <span className="truncate">
-                            {isOcrRunning
-                              ? ocrStatusText || 'Running OCR…'
-                              : `Run OCR (${scannedCount})`}
-                          </span>
-                        </button>
+                        <span className="inline-flex max-w-full items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onRunOcrDocument(doc.id)}
+                            disabled={Boolean(ocrDocId)}
+                            aria-label={`Run text recognition on ${doc.name}`}
+                            title={isOcrRunning && ocrStatusText ? ocrStatusText : undefined}
+                            data-testid="sidebar-ocr-btn"
+                            className="inline-flex max-w-full items-center gap-1 rounded-sm text-xs font-medium text-amber-800 transition-colors hover:text-amber-950 hover:underline disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
+                          >
+                            <ScanText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span className="truncate">
+                              {isOcrRunning
+                                ? ocrStatusText || 'Running OCR…'
+                                : `Run OCR (${scannedCount})`}
+                            </span>
+                          </button>
+                          {isOcrRunning && onCancelOcr && (
+                            <button
+                              type="button"
+                              onClick={onCancelOcr}
+                              aria-label={`Cancel text recognition on ${doc.name}`}
+                              data-testid="sidebar-ocr-cancel-btn"
+                              className="shrink-0 rounded-sm text-[11px] font-medium text-slate-600 underline hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </span>
                       )}
                     </div>
                   </div>

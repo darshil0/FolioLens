@@ -1,4 +1,4 @@
-import { type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type DragEvent, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { FileText, Loader2, Upload } from 'lucide-react';
 import {
   isApiErrorResponse,
@@ -25,8 +25,11 @@ import {
   type InstantLocalMatch,
   matchesToCsv,
   parseRecentSearches,
+  selectRelevantPagesForContext,
   sortMatches,
 } from './utils/searchUtils';
+import { selectPagesForSummary } from './utils/summaryUtils';
+import { selectPagesForComparison } from './utils/compareUtils';
 import { filterDocumentPagesByRange, parsePageRange } from './utils/pageRangeUtils';
 import type { LoadedPdfRecord } from './utils/pdfService';
 import {
@@ -38,6 +41,7 @@ import {
   clearStoredBookmarks,
   deleteStoredBookmark,
   deleteStoredDocument,
+  deleteStoredSummary,
   loadAllStoredBookmarks,
   loadAllStoredDocuments,
   loadAllStoredSummaries,
@@ -54,7 +58,6 @@ import {
   slugifyFilename,
   triggerTextDownload,
 } from './utils/exportUtils';
-import { createSamplePdfFiles } from './utils/samplePdfs';
 import { Header, type WorkspaceTab } from './components/Header';
 import { Sidebar } from './components/Sidebar';
 import { SearchComposer } from './components/SearchComposer';
@@ -102,8 +105,11 @@ export default function App() {
   const summarySeqRef = useRef(0);
   const compareAbortRef = useRef<AbortController | null>(null);
   const compareSeqRef = useRef(0);
+  const ocrAbortRef = useRef<AbortController | null>(null);
+  const ocrDocIdRef = useRef<string | null>(null);
   const recordsRef = useRef<LoadedPdfRecord[]>([]);
   const summariesRef = useRef<Record<string, DocumentSummary>>({});
+  const allMatchesRef = useRef<SearchMatch[]>([]);
   const dragDepthRef = useRef(0);
 
   const [records, setRecords] = useState<LoadedPdfRecord[]>([]);
@@ -155,6 +161,7 @@ export default function App() {
   const [compareRightDocId, setCompareRightDocId] = useState<string | null>(null);
   const [compareLeftPage, setCompareLeftPage] = useState<number>(1);
   const [compareRightPage, setCompareRightPage] = useState<number>(1);
+  const [compareSyncPages, setCompareSyncPages] = useState<boolean>(false);
   const [compareHighlight, setCompareHighlight] = useState<string>('');
   const [compareLeftExactPhrase, setCompareLeftExactPhrase] = useState<string | undefined>(undefined);
   const [compareRightExactPhrase, setCompareRightExactPhrase] = useState<string | undefined>(undefined);
@@ -207,11 +214,20 @@ export default function App() {
     summariesRef.current = summariesByDocId;
   }, [summariesByDocId]);
 
+  useEffect(() => {
+    allMatchesRef.current = allMatches;
+  }, [allMatches]);
+
   const cancelDiff = useCallback(() => {
     compareAbortRef.current?.abort();
     compareSeqRef.current += 1;
     setIsComparingDiff(false);
     setCompareProgress(null);
+  }, []);
+
+  const cancelOcr = useCallback(() => {
+    ocrAbortRef.current?.abort();
+    ocrAbortRef.current = null;
   }, []);
 
   // Clean up in-flight requests & pdfjs workers on unmount
@@ -220,6 +236,7 @@ export default function App() {
       searchAbortRef.current?.abort();
       summaryAbortRef.current?.abort();
       compareAbortRef.current?.abort();
+      ocrAbortRef.current?.abort();
       for (const rec of recordsRef.current) {
         rec.destroy().catch(() => {});
       }
@@ -269,6 +286,7 @@ export default function App() {
               sizeBytes: item.meta.sizeBytes,
               addedAt: item.meta.addedAt,
               ocrPagesOverride: item.meta.ocrCompleted ? item.meta.pages : undefined,
+              ocrWordBoxesByPage: item.meta.ocrWordBoxesByPage,
               ocrCompleted: item.meta.ocrCompleted,
             });
             restored.push(rec);
@@ -345,6 +363,8 @@ export default function App() {
     [searchPageRange, maxSelectedPageCount]
   );
 
+  const deferredQuery = useDeferredValue(query);
+
   const instantLocalMatches = useMemo(() => {
     if (hasSearched || allMatches.length > 0 || isSearching || parsedSearchPageRange.error) {
       return [];
@@ -354,7 +374,7 @@ export default function App() {
     const rangedDocs = scopedDocs.map((doc) =>
       filterDocumentPagesByRange(doc, parsedSearchPageRange.pages)
     );
-    return findInstantLocalMatches(rangedDocs, query, 8);
+    return findInstantLocalMatches(rangedDocs, deferredQuery, 8);
   }, [
     hasSearched,
     allMatches.length,
@@ -362,7 +382,7 @@ export default function App() {
     parsedSearchPageRange,
     selectedDocuments,
     documents,
-    query,
+    deferredQuery,
   ]);
 
   const hasSampleDocs = useMemo(
@@ -399,9 +419,17 @@ export default function App() {
         }
         if (loaded.length > 0) {
           const allNext = commitRecords((prev) => [...prev, ...loaded]);
-          for (const rec of loaded) {
-            void saveStoredDocument({ id: rec.meta.id, meta: rec.meta, rawBytes: rec.rawBytes });
-          }
+          void Promise.all(
+            loaded.map((rec) =>
+              saveStoredDocument({ id: rec.meta.id, meta: rec.meta, rawBytes: rec.rawBytes })
+            )
+          ).then((results) => {
+            if (results.some((ok) => !ok)) {
+              setUploadError(
+                'Local browser storage appears full or restricted. Uploaded PDFs remain available for this session only.'
+              );
+            }
+          });
           setSelectedDocIds((prev) => {
             const next = new Set(prev);
             for (const rec of loaded) next.add(rec.meta.id);
@@ -431,6 +459,7 @@ export default function App() {
     setUploadError(null);
     setIsLoadingFiles(true);
     try {
+      const { createSamplePdfFiles } = await import('./utils/samplePdfs');
       const sampleFiles = await createSamplePdfFiles();
       const existingNames = new Set(recordsRef.current.map((r) => r.meta.name));
       const filesToLoad = sampleFiles.filter((file) => !existingNames.has(file.name));
@@ -446,9 +475,17 @@ export default function App() {
 
       // Functional commit reads the latest records, so concurrent uploads are kept
       const allNext = commitRecords((prev) => [...prev, ...loaded]);
-      for (const rec of loaded) {
-        void saveStoredDocument({ id: rec.meta.id, meta: rec.meta, rawBytes: rec.rawBytes });
-      }
+      void Promise.all(
+        loaded.map((rec) =>
+          saveStoredDocument({ id: rec.meta.id, meta: rec.meta, rawBytes: rec.rawBytes })
+        )
+      ).then((results) => {
+        if (results.some((ok) => !ok)) {
+          setUploadError(
+            'Local browser storage appears full or restricted. Sample PDFs remain available for this session only.'
+          );
+        }
+      });
       setSelectedDocIds((prev) => {
         const next = new Set(prev);
         for (const rec of loaded) next.add(rec.meta.id);
@@ -471,6 +508,9 @@ export default function App() {
     (docId: string) => {
       const target = recordsRef.current.find((r) => r.meta.id === docId);
       cancelSearch();
+      if (ocrDocIdRef.current === docId) {
+        cancelOcr();
+      }
       const next = commitRecords((prev) => prev.filter((r) => r.meta.id !== docId));
 
       if (target) {
@@ -501,9 +541,10 @@ export default function App() {
         setCompareRightPage(1);
         setCompareRightExactPhrase(undefined);
       }
+      const prevMatches = allMatchesRef.current;
       setAllMatches((prev) => prev.filter((m) => m.fileId !== docId));
       setActiveMatchId((curr) =>
-        curr && allMatches.find((m) => m.id === curr)?.fileId === docId ? null : curr
+        curr && prevMatches.find((m) => m.id === curr)?.fileId === docId ? null : curr
       );
       setFileFilter((curr) => (curr === docId ? 'all' : curr));
       setSummariesByDocId((prev) => {
@@ -546,7 +587,7 @@ export default function App() {
         setViewerExactPhrase(undefined);
       }
     },
-    [activeDocId, compareLeftDocId, compareRightDocId, summaryModalDocId, allMatches, cancelSearch, commitRecords]
+    [activeDocId, compareLeftDocId, compareRightDocId, summaryModalDocId, cancelSearch, cancelOcr, commitRecords]
   );
 
   const handleSearch = useCallback(
@@ -580,18 +621,32 @@ export default function App() {
       setActiveMatchId(null);
 
       try {
+        const rangedDocs = scopedRecords.map((r) =>
+          filterDocumentPagesByRange(r.meta, parsedSearchPageRange.pages)
+        );
+        if (rangedDocs.every((d) => d.pages.every((p) => !p.text.trim()))) {
+          setSearchError({
+            variant: 'error',
+            message:
+              'No readable text exists in the selected page range. Widen the range or run OCR on scanned pages.',
+          });
+          setIsSearching(false);
+          setSearchProgress(null);
+          return;
+        }
+        // Pre-budget client-side to keep payload well under the 6 MB server cap
+        const preBudgeted = selectRelevantPagesForContext(rangedDocs, q);
         const body: SearchApiRequest = {
           query: q,
-          documents: scopedRecords.map((r) => {
-            const ranged = filterDocumentPagesByRange(r.meta, parsedSearchPageRange.pages);
-            return {
-              id: ranged.id,
-              name: ranged.name,
-              pageCount: ranged.pageCount,
-              pages: ranged.pages,
-            };
-          }),
+          documents: preBudgeted.documents.map((doc) => ({
+            id: doc.id,
+            name: doc.name,
+            pageCount: doc.pageCount,
+            pages: doc.pages,
+          })),
           maxResults: 12,
+          clientTotalPages: preBudgeted.totalPages,
+          clientTruncated: preBudgeted.truncated,
         };
 
         const response = await fetch('/api/search', {
@@ -715,15 +770,27 @@ export default function App() {
       setTermFilter('');
 
       const liveRecords = recordsRef.current;
-      const docByName = new Map(liveRecords.map((r) => [r.meta.name, r.meta]));
+      const docById = new Map(liveRecords.map((r) => [r.meta.id, r.meta]));
+      const nameCounts = new Map<string, number>();
+      for (const r of liveRecords) {
+        nameCounts.set(r.meta.name, (nameCounts.get(r.meta.name) ?? 0) + 1);
+      }
+      const uniqueDocByName = new Map(
+        liveRecords
+          .filter((r) => nameCounts.get(r.meta.name) === 1)
+          .map((r) => [r.meta.name, r.meta])
+      );
       const reusable = entry.matches
         .map((m) => {
-          const live = docByName.get(m.fileName);
+          const live = docById.get(m.fileId) ?? uniqueDocByName.get(m.fileName);
           if (!live) return null;
+          if (!Number.isInteger(m.pageNumber) || m.pageNumber < 1 || m.pageNumber > live.pageCount) {
+            return null;
+          }
           return {
             ...m,
             fileId: live.id,
-            pageNumber: Math.max(1, Math.min(live.pageCount, m.pageNumber)),
+            fileName: live.name,
           };
         })
         .filter((m): m is SearchMatch => m !== null);
@@ -891,20 +958,38 @@ export default function App() {
       try {
         const rangedLeft = filterDocumentPagesByRange(leftRec.meta, leftPages);
         const rangedRight = filterDocumentPagesByRange(rightRec.meta, rightPages);
+        if (
+          rangedLeft.pages.every((p) => !p.text.trim()) ||
+          rangedRight.pages.every((p) => !p.text.trim())
+        ) {
+          setCompareError({
+            variant: 'error',
+            message:
+              'Both selected page ranges must contain readable text. Widen the range or run OCR on scanned pages first.',
+          });
+          setIsComparingDiff(false);
+          setCompareProgress(null);
+          return;
+        }
+        // Pre-budget client-side to keep payload well under the 6 MB server cap
+        const preBudgeted = selectPagesForComparison(rangedLeft.pages, rangedRight.pages);
         const body: CompareApiRequest = {
           leftDocument: {
             id: rangedLeft.id,
             name: rangedLeft.name,
             pageCount: rangedLeft.pageCount,
-            pages: rangedLeft.pages,
+            pages: preBudgeted.leftPages,
           },
           rightDocument: {
             id: rangedRight.id,
             name: rangedRight.name,
             pageCount: rangedRight.pageCount,
-            pages: rangedRight.pages,
+            pages: preBudgeted.rightPages,
           },
           focusQuery: focusQuery || undefined,
+          clientLeftTotalPages: preBudgeted.leftTotalPages,
+          clientRightTotalPages: preBudgeted.rightTotalPages,
+          clientTruncated: preBudgeted.truncated,
         };
 
         const response = await fetch('/api/compare', {
@@ -1008,13 +1093,17 @@ export default function App() {
     });
 
     try {
+      // Pre-budget client-side to keep payload well under the 6 MB server cap
+      const preBudgeted = selectPagesForSummary(target.meta.pages);
       const body: SummarizeApiRequest = {
         document: {
           id: target.meta.id,
           name: target.meta.name,
           pageCount: target.meta.pageCount,
-          pages: target.meta.pages,
+          pages: preBudgeted.pages,
         },
+        clientTotalPages: preBudgeted.totalPages,
+        clientTruncated: preBudgeted.truncated,
       };
 
       const response = await fetch('/api/summarize', {
@@ -1055,7 +1144,13 @@ export default function App() {
       const summary = payload.summary;
       setGeminiConfigured(true);
       setSummariesByDocId((prev) => ({ ...prev, [docId]: summary }));
-      void saveStoredSummary(summary);
+      void saveStoredSummary(summary).then((ok) => {
+        if (!ok) {
+          setUploadError(
+            'Could not save this summary to browser storage. It will stay visible until you reload.'
+          );
+        }
+      });
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (reqSeq !== summarySeqRef.current) return;
@@ -1107,17 +1202,22 @@ export default function App() {
 
   const handleRunOcrDocument = useCallback(
     async (docId: string) => {
-      if (ocrDocId) return;
+      if (ocrDocIdRef.current) return;
       const target = recordsRef.current.find((r) => r.meta.id === docId);
       if (!target) return;
 
+      const controller = new AbortController();
+      ocrAbortRef.current = controller;
+      ocrDocIdRef.current = docId;
       setOcrDocId(docId);
       setOcrStatusText('Starting text recognition…');
       setUploadError(null);
       try {
         const { updatedMeta, updatedGeometry } = await runOcrOnPdfRecord(target, {
           onProgress: (p) => setOcrStatusText(p.status),
+          signal: controller.signal,
         });
+        if (controller.signal.aborted) return;
         commitRecords((prev) =>
           prev.map((rec) =>
             rec.meta.id === docId
@@ -1125,7 +1225,30 @@ export default function App() {
               : rec
           )
         );
-        void updateStoredDocumentMeta(updatedMeta);
+        // Invalidate stale cached summaries & comparison diffs derived from pre-OCR text
+        void deleteStoredSummary(docId);
+        setSummariesByDocId((prev) => {
+          if (!(docId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[docId];
+          return copy;
+        });
+        setComparisonDiffByPair((prev) => {
+          const staleKeys = Object.keys(prev).filter(
+            (k) => prev[k].leftDocumentId === docId || prev[k].rightDocumentId === docId
+          );
+          if (staleKeys.length === 0) return prev;
+          const copy = { ...prev };
+          for (const k of staleKeys) delete copy[k];
+          return copy;
+        });
+        void updateStoredDocumentMeta(updatedMeta).then((ok) => {
+          if (!ok) {
+            setUploadError(
+              'OCR finished, but local browser storage could not persist the updated text.'
+            );
+          }
+        });
       } catch (err) {
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
           setUploadError(
@@ -1133,11 +1256,15 @@ export default function App() {
           );
         }
       } finally {
+        if (ocrAbortRef.current === controller) {
+          ocrAbortRef.current = null;
+        }
+        ocrDocIdRef.current = null;
         setOcrDocId(null);
         setOcrStatusText(null);
       }
     },
-    [ocrDocId, commitRecords]
+    [commitRecords]
   );
 
   const bookmarkedMatchKeys = useMemo(
@@ -1169,9 +1296,9 @@ export default function App() {
 
   const handleOpenBookmark = useCallback((bookmark: BookmarkedPassage) => {
     const liveRecords = recordsRef.current;
-    const target =
-      liveRecords.find((r) => r.meta.id === bookmark.match.fileId) ??
-      liveRecords.find((r) => r.meta.name === bookmark.match.fileName);
+    const byId = liveRecords.find((r) => r.meta.id === bookmark.match.fileId);
+    const sameNameMatches = liveRecords.filter((r) => r.meta.name === bookmark.match.fileName);
+    const target = byId ?? (sameNameMatches.length === 1 ? sameNameMatches[0] : undefined);
     if (!target) {
       setUploadError(
         `"${bookmark.match.fileName}" is no longer loaded. Upload it again to open page ${bookmark.match.pageNumber}.`
@@ -1261,7 +1388,7 @@ export default function App() {
         return;
       }
 
-      if (isEditable || summaryModalDocId || shortcutsOpen) return;
+      if (isEditable || summaryModalDocId || shortcutsOpen || sidebarOpen) return;
 
       if (e.key === '/') {
         const inputId =
@@ -1319,8 +1446,15 @@ export default function App() {
         const delta = e.key === ']' ? 1 : -1;
         if (activeTab === 'compare') {
           const leftDoc = recordsRef.current.find((r) => r.meta.id === compareLeftDocId) ?? recordsRef.current[0];
+          const rightDoc =
+            recordsRef.current.find((r) => r.meta.id === compareRightDocId) ??
+            recordsRef.current[1] ??
+            recordsRef.current[0];
           if (leftDoc) {
             setCompareLeftPage((p) => Math.max(1, Math.min(leftDoc.meta.pageCount, p + delta)));
+          }
+          if (compareSyncPages && rightDoc) {
+            setCompareRightPage((p) => Math.max(1, Math.min(rightDoc.meta.pageCount, p + delta)));
           }
         } else {
           const doc = recordsRef.current.find((r) => r.meta.id === activeDocId) ?? recordsRef.current[0];
@@ -1343,8 +1477,11 @@ export default function App() {
     query,
     activeDocId,
     compareLeftDocId,
+    compareRightDocId,
+    compareSyncPages,
     summaryModalDocId,
     shortcutsOpen,
+    sidebarOpen,
   ]);
 
   return (
@@ -1432,6 +1569,7 @@ export default function App() {
           onSelectAllSearchDocs={handleSelectAllSearchDocs}
           onSummarizeDocument={(docId) => handleOpenSummary(docId, false)}
           onRunOcrDocument={handleRunOcrDocument}
+          onCancelOcr={cancelOcr}
           summarizingDocId={isSummarizing ? summaryModalDocId : null}
           summarizedDocIds={summarizedDocIds}
           onRemoveDocument={handleRemoveDocument}
@@ -1540,6 +1678,8 @@ export default function App() {
               }}
               onLeftPageChange={setCompareLeftPage}
               onRightPageChange={setCompareRightPage}
+              syncPages={compareSyncPages}
+              onSyncPagesChange={setCompareSyncPages}
               onSharedHighlightChange={(val) => {
                 setCompareHighlight(val);
                 setCompareLeftExactPhrase(undefined);

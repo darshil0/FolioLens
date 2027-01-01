@@ -6,12 +6,36 @@ import type {
   SummaryItem,
 } from '../types';
 
+/**
+ * Escapes untrusted PDF filenames, quotes, snippets, or user notes so they
+ * cannot inject Markdown headings, links, inline HTML, tables, or code spans.
+ */
+export function escapeMarkdownInline(value: string): string {
+  return value
+    .replace(/\r?\n/g, ' ')
+    .replace(/\\/g, '\\\\')
+    .replace(/([`*_[\]<>|~])/g, '\\$1')
+    .trim();
+}
+
+function formatMarkdownBlockquote(value: string): string {
+  const safeLines = value
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(/\\/g, '\\\\')
+        .replace(/([`*_[\]<>|~])/g, '\\$1')
+        .replace(/^#+\s/, (m) => `\\${m}`)
+    );
+  return safeLines.map((line) => `> ${line}`).join('\n');
+}
+
 function formatSummaryItemsMarkdown(heading: string, items: SummaryItem[]): string[] {
   if (items.length === 0) return [];
   const lines = ['', `## ${heading}`, ''];
   for (const item of items) {
     const cite = item.pageNumber ? ` *(p. ${item.pageNumber})*` : '';
-    lines.push(`- ${item.text}${cite}`);
+    lines.push(`- ${escapeMarkdownInline(item.text)}${cite}`);
   }
   return lines;
 }
@@ -19,7 +43,7 @@ function formatSummaryItemsMarkdown(heading: string, items: SummaryItem[]): stri
 export function formatSummaryAsMarkdown(summary: DocumentSummary): string {
   const dateStr = new Date(summary.generatedAt).toISOString().slice(0, 10);
   const lines = [
-    `# Executive Summary: ${summary.documentName}`,
+    `# Executive Summary: ${escapeMarkdownInline(summary.documentName)}`,
     '',
     `- **Pages analyzed:** ${summary.pagesAnalyzed} of ${summary.totalPages}`,
     `- **Generated:** ${dateStr}`,
@@ -31,7 +55,7 @@ export function formatSummaryAsMarkdown(summary: DocumentSummary): string {
     '',
     '## Overview',
     '',
-    summary.overview,
+    escapeMarkdownInline(summary.overview),
     ...formatSummaryItemsMarkdown('Key Takeaways', summary.keyTakeaways),
     ...formatSummaryItemsMarkdown('Key Dates, Limits & Figures', summary.keyFiguresAndDates),
     ...formatSummaryItemsMarkdown('Obligations, Risks & Action Items', summary.actionItemsAndRisks),
@@ -45,24 +69,29 @@ export function formatBookmarksAsMarkdown(
   title = 'FolioLens Saved Passages'
 ): string {
   const dateStr = new Date().toISOString().slice(0, 10);
-  const lines = [`# ${title}`, '', `*Exported ${dateStr} · ${bookmarks.length} saved ${bookmarks.length === 1 ? 'passage' : 'passages'}*`, ''];
+  const lines = [
+    `# ${escapeMarkdownInline(title)}`,
+    '',
+    `*Exported ${dateStr} · ${bookmarks.length} saved ${bookmarks.length === 1 ? 'passage' : 'passages'}*`,
+    '',
+  ];
 
   bookmarks.forEach((bm, idx) => {
     lines.push(
-      `## ${idx + 1}. ${bm.match.fileName} (p. ${bm.match.pageNumber})`,
+      `## ${idx + 1}. ${escapeMarkdownInline(bm.match.fileName)} (p. ${bm.match.pageNumber})`,
       '',
       `**Relevance:** ${Math.round(bm.match.relevanceScore)}%  `,
-      `**Question:** ${bm.query || 'General review'}`,
+      `**Question:** ${escapeMarkdownInline(bm.query || 'General review')}`,
       '',
-      `> ${bm.match.snippet.replace(/\r?\n/g, '\n> ')}`,
+      formatMarkdownBlockquote(bm.match.snippet),
       '',
-      `**Why it matches:** ${bm.match.reason}`
+      `**Why it matches:** ${escapeMarkdownInline(bm.match.reason)}`
     );
     if (bm.tags && bm.tags.length > 0) {
-      lines.push('', `**Tags:** ${bm.tags.join(', ')}`);
+      lines.push('', `**Tags:** ${bm.tags.map(escapeMarkdownInline).join(', ')}`);
     }
     if (bm.note && bm.note.trim()) {
-      lines.push('', `**Note:** ${bm.note.trim()}`);
+      lines.push('', `**Note:** ${escapeMarkdownInline(bm.note.trim())}`);
     }
     lines.push('');
   });
@@ -77,24 +106,29 @@ export function formatSearchResultsAsMarkdown(
 ): string {
   const dateStr = new Date().toISOString().slice(0, 10);
   const lines = [
-    `# Search Results: ${query || 'Document Search'}`,
+    `# Search Results: ${escapeMarkdownInline(query || 'Document Search')}`,
     '',
     `*Exported ${dateStr} · ${matches.length} ${matches.length === 1 ? 'passage' : 'passages'}*`,
   ];
 
   if (answer.trim()) {
-    lines.push('', '## Direct Answer', '', answer.trim());
+    // Keep genuine numeric citation markers [n] legible while escaping Markdown syntax.
+    const safeAnswer = escapeMarkdownInline(answer.trim()).replace(
+      /\\\[(\d+)\\\]/g,
+      '[$1]'
+    );
+    lines.push('', '## Direct Answer', '', safeAnswer);
   }
 
   if (matches.length > 0) {
     lines.push('', '## Cited Passages', '');
     matches.forEach((m, idx) => {
       lines.push(
-        `### [${idx + 1}] ${m.fileName} (p. ${m.pageNumber}) — ${Math.round(m.relevanceScore)}% match`,
+        `### [${idx + 1}] ${escapeMarkdownInline(m.fileName)} (p. ${m.pageNumber}) — ${Math.round(m.relevanceScore)}% match`,
         '',
-        `> ${m.snippet.replace(/\r?\n/g, '\n> ')}`,
+        formatMarkdownBlockquote(m.snippet),
         '',
-        `**Why it matches:** ${m.reason}`,
+        `**Why it matches:** ${escapeMarkdownInline(m.reason)}`,
         ''
       );
     });
@@ -105,21 +139,23 @@ export function formatSearchResultsAsMarkdown(
 
 export function formatComparisonAsMarkdown(diff: DocumentComparisonDiff): string {
   const dateStr = new Date(diff.generatedAt).toISOString().slice(0, 10);
+  const leftName = escapeMarkdownInline(diff.leftDocumentName);
+  const rightName = escapeMarkdownInline(diff.rightDocumentName);
   const lines = [
-    `# Document Comparison: ${diff.leftDocumentName} vs. ${diff.rightDocumentName}`,
+    `# Document Comparison: ${leftName} vs. ${rightName}`,
     '',
     `- **Generated:** ${dateStr}`,
     `- **Left pages analyzed:** ${diff.leftPagesAnalyzed} of ${diff.leftTotalPages}`,
     `- **Right pages analyzed:** ${diff.rightPagesAnalyzed} of ${diff.rightTotalPages}`,
   ];
   if (diff.focusQuery.trim()) {
-    lines.push(`- **Focus:** ${diff.focusQuery.trim()}`);
+    lines.push(`- **Focus:** ${escapeMarkdownInline(diff.focusQuery.trim())}`);
   }
   if (diff.truncated) {
     lines.push('- **Note:** Representative pages sampled from one or both documents.');
   }
 
-  lines.push('', '## Overview', '', diff.overview);
+  lines.push('', '## Overview', '', escapeMarkdownInline(diff.overview));
 
   if (diff.findings.length > 0) {
     lines.push('', '## Clause Findings', '');
@@ -130,35 +166,40 @@ export function formatComparisonAsMarkdown(diff: DocumentComparisonDiff): string
           : item.severity === 'difference'
           ? 'DIFFERENCE'
           : 'ALIGNED';
-      lines.push(`### [${label}] ${item.topic}`, '', item.explanation, '');
+      lines.push(
+        `### [${label}] ${escapeMarkdownInline(item.topic)}`,
+        '',
+        escapeMarkdownInline(item.explanation),
+        ''
+      );
       if (item.leftQuote || item.leftPage) {
-        lines.push(
-          `**${diff.leftDocumentName}${item.leftPage ? ` (p. ${item.leftPage})` : ''}:** ${
-            item.leftQuote ? `> ${item.leftQuote.replace(/\r?\n/g, ' ')}` : 'Not stated.'
-          }`,
-          ''
-        );
+        lines.push(`**${leftName}${item.leftPage ? ` (p. ${item.leftPage})` : ''}:**`);
+        if (item.leftQuote) {
+          lines.push('', formatMarkdownBlockquote(item.leftQuote), '');
+        } else {
+          lines.push('Not stated.', '');
+        }
       }
       if (item.rightQuote || item.rightPage) {
-        lines.push(
-          `**${diff.rightDocumentName}${item.rightPage ? ` (p. ${item.rightPage})` : ''}:** ${
-            item.rightQuote ? `> ${item.rightQuote.replace(/\r?\n/g, ' ')}` : 'Not stated.'
-          }`,
-          ''
-        );
+        lines.push(`**${rightName}${item.rightPage ? ` (p. ${item.rightPage})` : ''}:**`);
+        if (item.rightQuote) {
+          lines.push('', formatMarkdownBlockquote(item.rightQuote), '');
+        } else {
+          lines.push('Not stated.', '');
+        }
       }
     }
   }
 
   if (diff.missingFromLeft.length > 0) {
-    lines.push(`## Missing from ${diff.leftDocumentName}`, '');
-    for (const item of diff.missingFromLeft) lines.push(`- ${item}`);
+    lines.push(`## Missing from ${leftName}`, '');
+    for (const item of diff.missingFromLeft) lines.push(`- ${escapeMarkdownInline(item)}`);
     lines.push('');
   }
 
   if (diff.missingFromRight.length > 0) {
-    lines.push(`## Missing from ${diff.rightDocumentName}`, '');
-    for (const item of diff.missingFromRight) lines.push(`- ${item}`);
+    lines.push(`## Missing from ${rightName}`, '');
+    for (const item of diff.missingFromRight) lines.push(`- ${escapeMarkdownInline(item)}`);
     lines.push('');
   }
 
@@ -270,8 +311,13 @@ export function openPrintReport(title: string, htmlBody: string): void {
       },
       { once: true }
     );
-    win.focus();
-    win.print();
+    try {
+      win.focus();
+      win.print();
+    } catch {
+      window.clearTimeout(fallbackTimer);
+      removeIframe();
+    }
   };
 
   iframe.srcdoc = srcdoc;

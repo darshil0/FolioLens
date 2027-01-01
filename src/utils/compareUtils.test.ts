@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   comparisonToCsv,
+  countTotalOccurrencesInDoc,
   findMatchingPagesForTerm,
   findSharedTermsBetweenMatches,
   partitionMatchesByDocs,
@@ -104,7 +105,23 @@ test('comparisonToCsv outputs Left and Right sides safely with formula escaping'
   assert.match(csv, /Right,'=SUM\(A1\),Northwind\.pdf,4,91/);
 });
 
-test('selectPagesForComparison samples evenly when over budget and validateComparisonDiffPayload sorts conflicts first', () => {
+test('countTotalOccurrencesInDoc counts all pages beyond the 8-page jump-strip cap', () => {
+  const doc: PdfDocumentMeta = {
+    id: 'long-doc',
+    name: 'Long.pdf',
+    sizeBytes: 5000,
+    pageCount: 12,
+    addedAt: 0,
+    pages: Array.from({ length: 12 }, (_, i) => ({
+      pageNumber: i + 1,
+      text: 'SLA notice required.',
+    })),
+  };
+  assert.equal(findMatchingPagesForTerm(doc, 'SLA notice', 8).length, 8);
+  assert.equal(countTotalOccurrencesInDoc(doc, 'SLA notice'), 12);
+});
+
+test('selectPagesForComparison samples evenly and validateComparisonDiffPayload rejects out-of-range pages and verifies quotes verbatim', () => {
   const pages = Array.from({ length: 10 }, (_, i) => ({
     pageNumber: i + 1,
     text: `Page ${i + 1} `.repeat(80),
@@ -115,12 +132,54 @@ test('selectPagesForComparison samples evenly when over budget and validateCompa
   assert.equal(budget.leftPages[0].pageNumber, 1);
   assert.equal(budget.leftPages[budget.leftPages.length - 1].pageNumber, 10);
 
+  const clipped = selectPagesForComparison(
+    [{ pageNumber: 1, text: 'x'.repeat(200) }],
+    [{ pageNumber: 1, text: 'short' }],
+    5000,
+    50
+  );
+  assert.equal(clipped.truncated, true);
+
+  const leftPages = [
+    { pageNumber: 1, text: 'Both parties use AES-256 encryption.' },
+    { pageNumber: 3, text: 'Breach notification is within 24 hours.' },
+  ];
+  const rightPages = [
+    { pageNumber: 1, text: 'Both parties use AES-256 encryption.' },
+    { pageNumber: 2, text: 'Breach notification is within 72 hours.' },
+  ];
+
   const validated = validateComparisonDiffPayload(
     {
-      overview: 'Two retention windows conflict.',
+      overview: 'Two notification windows conflict.',
       findings: [
-        { topic: 'Encryption', severity: 'aligned', explanation: 'Both use AES-256.', leftPage: 1, rightPage: 1 },
-        { topic: 'Breach SLA', severity: 'conflict', explanation: '24h vs 72h.', leftPage: 99, rightPage: 0 },
+        {
+          topic: 'Encryption',
+          severity: 'aligned',
+          explanation: 'Both use AES-256.',
+          leftQuote: 'Both parties use AES-256 encryption.',
+          leftPage: 1,
+          rightQuote: 'Fabricated quote not present.',
+          rightPage: 1,
+        },
+        {
+          topic: 'Breach SLA',
+          severity: 'conflict',
+          explanation: '24h vs 72h.',
+          leftQuote: 'Breach notification is within 24 hours.',
+          leftPage: 99,
+          rightQuote: '',
+          rightPage: 0,
+        },
+        {
+          topic: 'Liability',
+          severity: 'difference',
+          explanation: 'Unverified page ref.',
+          leftQuote: '',
+          leftPage: 99,
+          rightQuote: '',
+          rightPage: 4,
+        },
       ],
       missingFromLeft: ['Subprocessor notice'],
       missingFromRight: [],
@@ -129,20 +188,29 @@ test('selectPagesForComparison samples evenly when over budget and validateCompa
       leftDocumentId: 'l1',
       leftDocumentName: 'Left.pdf',
       leftPageCount: 5,
+      leftPages,
       rightDocumentId: 'r1',
       rightDocumentName: 'Right.pdf',
       rightPageCount: 4,
+      rightPages,
       focusQuery: 'retention',
-      leftPagesAnalyzed: 5,
+      leftPagesAnalyzed: 2,
       leftTotalPages: 5,
-      rightPagesAnalyzed: 4,
+      rightPagesAnalyzed: 2,
       rightTotalPages: 4,
-      truncated: false,
+      truncated: true,
       model: 'gemini-helium',
     }
   );
   assert.equal(validated.findings[0].severity, 'conflict');
-  assert.equal(validated.findings[0].leftPage, 5);
+  // Unique verbatim quote repaired from invalid 99 to page 3
+  assert.equal(validated.findings[0].leftPage, 3);
   assert.equal(validated.findings[0].rightPage, null);
+  // Difference with empty quote and out-of-range page stays null (not clamped to 5)
+  assert.equal(validated.findings[1].leftPage, null);
+  assert.equal(validated.findings[1].rightPage, null);
+  // Fabricated rightQuote on aligned finding is cleared
+  assert.equal(validated.findings[2].rightQuote, '');
+  assert.equal(validated.findings[2].rightPage, null);
   assert.deepEqual(validated.missingFromLeft, ['Subprocessor notice']);
 });

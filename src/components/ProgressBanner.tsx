@@ -38,8 +38,6 @@ export function ProgressBanner({
 
   return (
     <div
-      role="status"
-      aria-live="polite"
       className="rounded-lg border border-blue-200 bg-blue-50/50 px-4 py-3"
       data-testid="progress-banner"
     >
@@ -49,7 +47,7 @@ export function ProgressBanner({
             className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-blue-800"
             aria-hidden="true"
           />
-          <div className="min-w-0">
+          <div className="min-w-0" role="status" aria-live="polite" aria-atomic="true">
             <p className="text-sm font-medium text-slate-900">{stage}</p>
             {detail && <p className="mt-0.5 text-xs text-slate-600">{detail}</p>}
           </div>

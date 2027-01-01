@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * **Document Search Scoping**: Added sidebar checkboxes so users can select which uploaded PDFs are included in each search.
 * **Scanned PDF OCR**: Added automatic low-text page detection and on-demand client-side OCR via lazily loaded `tesseract.js` in `Sidebar.tsx` and `PdfViewer.tsx`.
 * **Live Progress & Cancellation**: Added `ProgressBanner.tsx` with elapsed timer and **Cancel** control for search, compare search, and summary operations.
-* **Test Script**: Added `npm test` in `package.json` to run all four unit test suites (`searchUtils`, `summaryUtils`, `compareUtils`, `exportUtils`).
+* **Test Script**: Added `npm test` in `package.json` to run all six unit test suites (`textIntegrity`, `searchUtils`, `summaryUtils`, `compareUtils`, `exportUtils`, `pageRangeUtils`).
 * **Error Boundary**: Added a top-level React `ErrorBoundary` in `src/main.tsx` for graceful crash recovery.
 * **Executive Document Summaries**: Added server-side `POST /api/summarize` (`gemini-helium`, `store: false`) returning a structured JSON briefing (overview, key takeaways, key dates/limits/figures, and obligations/risks) with `SummaryModal.tsx`, sidebar/viewer triggers, caching, Markdown/PDF export, `summaryUtils.ts`, and `summaryUtils.test.ts`.
 
@@ -46,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Cleared `answer` and compare exact-phrase highlights properly when removing documents, and guarded clicking bookmarks whose source PDF is no longer loaded.
 * Cleaned up `pdfPage` when `getPage` resolves after render cancellation and added `Escape` revert support to the PDF viewer page input.
 * Fixed mobile header overlap at `390px` width by using an icon-only upload button below the `sm` breakpoint.
+* Completed end-to-end audit hardening: added `src/utils/textIntegrity.ts` (NFKC, ligature, smart-quote, soft-hyphen, and hyphenation-aware verbatim verification), stopped silent page clamping in search/summary/compare validation, enforced `maxResults` before remapping inline `[n]` citations, added nonce XML prompt delimiters with untrusted-data rules and internal doc aliases, propagated `AbortSignal`/`timeout_ms` to Gemini, added rate limiting/concurrency guard/`X-Request-Id`/production CSP, added client-side pre-budgeting, OCR cancellation + stale cache invalidation + persisted OCR word boxes, Markdown escaping, tightened CSV formula neutralization, `fileId`-first lookup for history/bookmarks, modal focus traps, `Try again` error boundary recovery, deferred local keyword search, lazy `samplePdfs` import, and accurate total occurrence counts in Compare.
 
 ## [1.0.0] - 2026-12-29
 

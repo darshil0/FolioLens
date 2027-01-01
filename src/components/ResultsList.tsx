@@ -124,7 +124,17 @@ export function ResultsList({
     return map;
   }, [allMatches]);
 
+  const draftQueryTokens = useMemo(() => tokenizeQuery(draftQuery), [draftQuery]);
   const answerSegments = useMemo(() => parseAnswerSegments(answer), [answer]);
+  const answerWithoutCitations = useMemo(
+    () =>
+      answer
+        .replace(/\[(\d+(?:\s*,\s*\d+)*)\]/g, '')
+        .replace(/[ \t]+([.,;:!?])/g, '$1')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trim(),
+    [answer]
+  );
 
   const handleCitationClick = (index1Based: number) => {
     const targetMatch = allMatches[index1Based - 1];
@@ -383,7 +393,7 @@ export function ResultsList({
                   <p className="mt-2 text-[13.5px] leading-6 text-slate-800">
                     <HighlightedText
                       text={item.preview}
-                      terms={tokenizeQuery(draftQuery)}
+                      terms={draftQueryTokens}
                       exactPhrase={item.matchedTerm}
                     />
                   </p>
@@ -412,7 +422,7 @@ export function ResultsList({
                 <h3 className="font-display text-xs font-semibold text-slate-900">
                   Direct answer
                 </h3>
-                <p className="mt-2 text-sm leading-6 text-slate-800">{answer}</p>
+                <p className="mt-2 text-sm leading-6 text-slate-800">{answerWithoutCitations}</p>
               </div>
             )}
             <div className="flex min-h-[200px] flex-col items-center justify-center rounded-xl border border-slate-200 bg-white px-6 py-10 text-center">

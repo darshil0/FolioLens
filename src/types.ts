@@ -53,6 +53,7 @@ export interface BookmarkedPassage {
   savedAt: number;
   match: SearchMatch;
   note?: string;
+  tags?: string[];
 }
 
 export interface ProgressState {
@@ -159,6 +160,49 @@ export interface SummarizeApiSuccessResponse {
   summary: DocumentSummary;
 }
 
+export type ComparisonDiffSeverity = 'conflict' | 'difference' | 'aligned';
+
+export interface ComparisonDiffItem {
+  id: string;
+  topic: string;
+  severity: ComparisonDiffSeverity;
+  explanation: string;
+  leftQuote: string;
+  leftPage: number | null;
+  rightQuote: string;
+  rightPage: number | null;
+}
+
+export interface DocumentComparisonDiff {
+  leftDocumentId: string;
+  leftDocumentName: string;
+  rightDocumentId: string;
+  rightDocumentName: string;
+  focusQuery: string;
+  overview: string;
+  findings: ComparisonDiffItem[];
+  missingFromLeft: string[];
+  missingFromRight: string[];
+  leftPagesAnalyzed: number;
+  leftTotalPages: number;
+  rightPagesAnalyzed: number;
+  rightTotalPages: number;
+  truncated: boolean;
+  /** Epoch milliseconds. */
+  generatedAt: number;
+  model: string;
+}
+
+export interface CompareApiRequest {
+  leftDocument: SearchApiDocumentPayload;
+  rightDocument: SearchApiDocumentPayload;
+  focusQuery?: string;
+}
+
+export interface CompareApiSuccessResponse {
+  comparison: DocumentComparisonDiff;
+}
+
 export function isApiErrorResponse(value: unknown): value is ApiErrorResponse {
   return (
     typeof value === 'object' &&
@@ -182,5 +226,15 @@ export function isSummarizeSuccess(value: unknown): value is SummarizeApiSuccess
     value !== null &&
     typeof (value as SummarizeApiSuccessResponse).summary === 'object' &&
     (value as SummarizeApiSuccessResponse).summary !== null
+  );
+}
+
+export function isCompareSuccess(value: unknown): value is CompareApiSuccessResponse {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as CompareApiSuccessResponse).comparison === 'object' &&
+    (value as CompareApiSuccessResponse).comparison !== null &&
+    Array.isArray((value as CompareApiSuccessResponse).comparison.findings)
   );
 }

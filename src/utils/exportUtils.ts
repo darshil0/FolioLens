@@ -1,4 +1,10 @@
-import type { BookmarkedPassage, DocumentSummary, SummaryItem } from '../types';
+import type {
+  BookmarkedPassage,
+  DocumentComparisonDiff,
+  DocumentSummary,
+  SearchMatch,
+  SummaryItem,
+} from '../types';
 
 function formatSummaryItemsMarkdown(heading: string, items: SummaryItem[]): string[] {
   if (items.length === 0) return [];
@@ -52,6 +58,9 @@ export function formatBookmarksAsMarkdown(
       '',
       `**Why it matches:** ${bm.match.reason}`
     );
+    if (bm.tags && bm.tags.length > 0) {
+      lines.push('', `**Tags:** ${bm.tags.join(', ')}`);
+    }
     if (bm.note && bm.note.trim()) {
       lines.push('', `**Note:** ${bm.note.trim()}`);
     }
@@ -59,6 +68,101 @@ export function formatBookmarksAsMarkdown(
   });
 
   return lines.join('\n');
+}
+
+export function formatSearchResultsAsMarkdown(
+  query: string,
+  answer: string,
+  matches: SearchMatch[]
+): string {
+  const dateStr = new Date().toISOString().slice(0, 10);
+  const lines = [
+    `# Search Results: ${query || 'Document Search'}`,
+    '',
+    `*Exported ${dateStr} · ${matches.length} ${matches.length === 1 ? 'passage' : 'passages'}*`,
+  ];
+
+  if (answer.trim()) {
+    lines.push('', '## Direct Answer', '', answer.trim());
+  }
+
+  if (matches.length > 0) {
+    lines.push('', '## Cited Passages', '');
+    matches.forEach((m, idx) => {
+      lines.push(
+        `### [${idx + 1}] ${m.fileName} (p. ${m.pageNumber}) — ${Math.round(m.relevanceScore)}% match`,
+        '',
+        `> ${m.snippet.replace(/\r?\n/g, '\n> ')}`,
+        '',
+        `**Why it matches:** ${m.reason}`,
+        ''
+      );
+    });
+  }
+
+  return `${lines.join('\n').trim()}\n`;
+}
+
+export function formatComparisonAsMarkdown(diff: DocumentComparisonDiff): string {
+  const dateStr = new Date(diff.generatedAt).toISOString().slice(0, 10);
+  const lines = [
+    `# Document Comparison: ${diff.leftDocumentName} vs. ${diff.rightDocumentName}`,
+    '',
+    `- **Generated:** ${dateStr}`,
+    `- **Left pages analyzed:** ${diff.leftPagesAnalyzed} of ${diff.leftTotalPages}`,
+    `- **Right pages analyzed:** ${diff.rightPagesAnalyzed} of ${diff.rightTotalPages}`,
+  ];
+  if (diff.focusQuery.trim()) {
+    lines.push(`- **Focus:** ${diff.focusQuery.trim()}`);
+  }
+  if (diff.truncated) {
+    lines.push('- **Note:** Representative pages sampled from one or both documents.');
+  }
+
+  lines.push('', '## Overview', '', diff.overview);
+
+  if (diff.findings.length > 0) {
+    lines.push('', '## Clause Findings', '');
+    for (const item of diff.findings) {
+      const label =
+        item.severity === 'conflict'
+          ? 'CONFLICT'
+          : item.severity === 'difference'
+          ? 'DIFFERENCE'
+          : 'ALIGNED';
+      lines.push(`### [${label}] ${item.topic}`, '', item.explanation, '');
+      if (item.leftQuote || item.leftPage) {
+        lines.push(
+          `**${diff.leftDocumentName}${item.leftPage ? ` (p. ${item.leftPage})` : ''}:** ${
+            item.leftQuote ? `> ${item.leftQuote.replace(/\r?\n/g, ' ')}` : 'Not stated.'
+          }`,
+          ''
+        );
+      }
+      if (item.rightQuote || item.rightPage) {
+        lines.push(
+          `**${diff.rightDocumentName}${item.rightPage ? ` (p. ${item.rightPage})` : ''}:** ${
+            item.rightQuote ? `> ${item.rightQuote.replace(/\r?\n/g, ' ')}` : 'Not stated.'
+          }`,
+          ''
+        );
+      }
+    }
+  }
+
+  if (diff.missingFromLeft.length > 0) {
+    lines.push(`## Missing from ${diff.leftDocumentName}`, '');
+    for (const item of diff.missingFromLeft) lines.push(`- ${item}`);
+    lines.push('');
+  }
+
+  if (diff.missingFromRight.length > 0) {
+    lines.push(`## Missing from ${diff.rightDocumentName}`, '');
+    for (const item of diff.missingFromRight) lines.push(`- ${item}`);
+    lines.push('');
+  }
+
+  return `${lines.join('\n').trim()}\n`;
 }
 
 export function formatResearchReportMarkdown(
@@ -220,6 +324,7 @@ export function buildBookmarksPrintHtml(bookmarks: BookmarkedPassage[]): string 
         <div class="meta">Question: ${escapeHtml(bm.query || 'General review')}</div>
         <blockquote>${escapeHtml(bm.match.snippet)}</blockquote>
         <p><strong>Why it matches:</strong> ${escapeHtml(bm.match.reason)}</p>
+        ${bm.tags && bm.tags.length > 0 ? `<p class="meta"><strong>Tags:</strong> ${escapeHtml(bm.tags.join(', '))}</p>` : ''}
         ${bm.note?.trim() ? `<p><strong>Note:</strong> ${escapeHtml(bm.note.trim())}</p>` : ''}
       </div>`
     )

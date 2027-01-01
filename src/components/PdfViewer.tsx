@@ -8,6 +8,7 @@ import {
   FileText,
   Maximize2,
   Minus,
+  PanelLeft,
   Plus,
   ScanText,
   Search,
@@ -38,6 +39,119 @@ interface PdfViewerProps {
   scopeToActiveDoc?: boolean;
   hideLeftBorder?: boolean;
   viewerLabel?: string;
+}
+
+interface OutlineEntry {
+  title: string;
+  pageNumber: number | null;
+  level: number;
+}
+
+function PageThumbnail({
+  record,
+  pageNumber,
+  isActive,
+  hitCount,
+  onSelect,
+}: {
+  record: LoadedPdfRecord;
+  pageNumber: number;
+  isActive: boolean;
+  hitCount: number;
+  onSelect: (page: number) => void;
+}) {
+  const thumbCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rootRef = useRef<HTMLButtonElement | null>(null);
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '120px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!visible || !thumbCanvasRef.current) return;
+    let cancelled = false;
+    let task: { cancel: () => void; promise: Promise<void> } | null = null;
+
+    async function renderThumb() {
+      try {
+        const pdfPage = await record.proxy.getPage(pageNumber);
+        if (cancelled) {
+          if (typeof pdfPage.cleanup === 'function') pdfPage.cleanup();
+          return;
+        }
+        const base = pdfPage.getViewport({ scale: 1 });
+        const scale = 88 / Math.max(1, base.width);
+        const vp = pdfPage.getViewport({ scale });
+        const canvas = thumbCanvasRef.current;
+        if (!canvas || cancelled) {
+          if (typeof pdfPage.cleanup === 'function') pdfPage.cleanup();
+          return;
+        }
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        canvas.width = Math.ceil(vp.width);
+        canvas.height = Math.ceil(vp.height);
+        task = pdfPage.render({ canvasContext: ctx, canvas, viewport: vp });
+        await task.promise;
+        if (typeof pdfPage.cleanup === 'function') pdfPage.cleanup();
+      } catch {
+        // Ignore cancelled or failed thumbnail previews quietly
+      }
+    }
+
+    renderThumb();
+    return () => {
+      cancelled = true;
+      if (task) task.cancel();
+    };
+  }, [visible, record, pageNumber]);
+
+  return (
+    <button
+      ref={rootRef}
+      type="button"
+      onClick={() => onSelect(pageNumber)}
+      aria-current={isActive ? 'page' : undefined}
+      data-testid={`viewer-thumb-${pageNumber}`}
+      className={`group flex w-full flex-col items-center gap-1 rounded-md border p-1.5 text-center transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 ${
+        isActive
+          ? 'border-blue-600 bg-blue-50/70'
+          : 'border-transparent hover:border-slate-300 hover:bg-slate-50'
+      }`}
+    >
+      <div className="relative flex w-full items-center justify-center overflow-hidden rounded-sm border border-slate-200 bg-white aspect-[3/4]">
+        <canvas ref={thumbCanvasRef} className="block max-h-full max-w-full" />
+        {hitCount > 0 && (
+          <span
+            title={`${hitCount} match${hitCount === 1 ? '' : 'es'}`}
+            className="absolute right-1 top-1 rounded bg-amber-300/95 px-1 font-mono text-[10px] font-semibold tabular-nums text-slate-900"
+          >
+            {hitCount}
+          </span>
+        )}
+      </div>
+      <span
+        className={`font-mono text-[10.5px] tabular-nums ${
+          isActive ? 'font-semibold text-blue-900' : 'text-slate-600'
+        }`}
+      >
+        p. {pageNumber}
+      </span>
+    </button>
+  );
 }
 
 export function PdfViewer({
@@ -75,11 +189,67 @@ export function PdfViewer({
   const [pageInput, setPageInput] = useState<string>(String(pageNumber));
   const [activeOccurrenceIdx, setActiveOccurrenceIdx] = useState<number>(0);
   const [renderError, setRenderError] = useState<string | null>(null);
+  const [showNavPanel, setShowNavPanel] = useState<boolean>(false);
+  const [navTab, setNavTab] = useState<'pages' | 'outline'>('pages');
+  const [outlineItems, setOutlineItems] = useState<OutlineEntry[]>([]);
 
   const activeRecord = useMemo(
     () => records.find((r) => r.meta.id === activeDocId) ?? records[0] ?? null,
     [records, activeDocId]
   );
+
+  // Extract PDF outline/bookmarks when present
+  useEffect(() => {
+    if (!activeRecord) {
+      setOutlineItems([]);
+      return;
+    }
+    let cancelled = false;
+    async function loadOutline() {
+      try {
+        const raw = await activeRecord!.proxy.getOutline();
+        if (cancelled || !raw || raw.length === 0) {
+          if (!cancelled) setOutlineItems([]);
+          return;
+        }
+        const flat: OutlineEntry[] = [];
+        const walk = async (items: typeof raw, level: number) => {
+          for (const item of items) {
+            if (flat.length >= 60) break;
+            let pageNum: number | null = null;
+            try {
+              const dest =
+                typeof item.dest === 'string'
+                  ? await activeRecord!.proxy.getDestination(item.dest)
+                  : item.dest;
+              if (Array.isArray(dest) && dest[0]) {
+                const idx = await activeRecord!.proxy.getPageIndex(dest[0] as Parameters<typeof activeRecord.proxy.getPageIndex>[0]);
+                if (Number.isFinite(idx) && idx >= 0) {
+                  pageNum = idx + 1;
+                }
+              }
+            } catch {
+              pageNum = null;
+            }
+            if (item.title?.trim()) {
+              flat.push({ title: item.title.trim(), pageNumber: pageNum, level });
+            }
+            if (item.items && item.items.length > 0 && level < 2) {
+              await walk(item.items, level + 1);
+            }
+          }
+        };
+        await walk(raw, 0);
+        if (!cancelled) setOutlineItems(flat);
+      } catch {
+        if (!cancelled) setOutlineItems([]);
+      }
+    }
+    loadOutline();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRecord]);
 
   const safePage = activeRecord
     ? Math.max(1, Math.min(activeRecord.meta.pageCount, pageNumber))
@@ -118,6 +288,17 @@ export function PdfViewer({
     const targetMetas = scopeToActiveDoc && activeRecord ? [activeRecord.meta] : allDocMetas;
     return findAllViewerOccurrences(targetMetas, deferredHighlightQuery);
   }, [allDocMetas, activeRecord, scopeToActiveDoc, deferredHighlightQuery]);
+
+  const hitCountByPage = useMemo(() => {
+    const map = new Map<number, number>();
+    if (!activeRecord || !deferredHighlightQuery.trim()) return map;
+    for (const occ of occurrences) {
+      if (occ.fileId === activeRecord.meta.id) {
+        map.set(occ.pageNumber, (map.get(occ.pageNumber) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [activeRecord, deferredHighlightQuery, occurrences]);
 
   // Reset occurrence pointer when query changes
   useEffect(() => {
@@ -307,6 +488,22 @@ export function PdfViewer({
                 <ChevronLeft className="h-4 w-4" aria-hidden="true" />
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setShowNavPanel((v) => !v)}
+              aria-pressed={showNavPanel}
+              aria-label="Toggle page thumbnails and outline"
+              title="Page thumbnails & outline"
+              data-testid={`${idPrefix}-nav-toggle`}
+              className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 ${
+                showNavPanel
+                  ? 'border-blue-300 bg-blue-50 text-blue-900'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <PanelLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden xl:inline">Pages</span>
+            </button>
             <label htmlFor={`${idPrefix}-doc-select`} className="sr-only">
               Active PDF document
             </label>
@@ -507,54 +704,130 @@ export function PdfViewer({
         </div>
       )}
 
-      {/* Rendered PDF page + fast CSS highlight overlay */}
-      <div
-        ref={containerRef}
-        className="workspace-scroll flex-1 overflow-auto p-4 sm:p-5"
-        data-testid="pdf-viewer-canvas-scroll"
-      >
-        {renderError ? (
-          <div className="mx-auto max-w-sm rounded-lg border border-red-200 bg-red-50 p-4 text-center text-sm text-red-900">
-            {renderError}
-          </div>
-        ) : (
-          <div
-            ref={pageFrameRef}
-            className="relative mx-auto overflow-hidden rounded-sm border border-slate-300/80 bg-white shadow-sm"
-            style={{ width: `${pageSize.width}px`, height: `${pageSize.height}px` }}
-            data-testid="pdf-page-frame"
-            data-page={safePage}
-            data-highlight-count={highlightRects.length}
+      {/* Main PDF stage with optional collapsible thumbnails / outline rail */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {showNavPanel && (
+          <nav
+            aria-label="Pages and outline"
+            data-testid={`${idPrefix}-nav-panel`}
+            className="flex w-32 shrink-0 flex-col border-r border-slate-200 bg-white sm:w-36"
           >
-            <canvas
-              ref={canvasRef}
-              role="img"
-              aria-label={`Page ${safePage} of ${activeRecord.meta.name}`}
-              className="block h-full w-full"
-              data-testid="pdf-canvas"
-            />
-            {/* Hardware-accelerated highlight layer decoupled from canvas redraw */}
-            <div className="pointer-events-none absolute inset-0" aria-hidden="true">
-              {highlightRects.map((rect) => (
-                <div
-                  key={rect.id}
-                  data-testid="pdf-highlight-rect"
-                  className={`pdf-highlight-box ${
-                    rect.matchGroup === activeRectGroup || rect.exact
-                      ? 'pdf-highlight-box-active'
-                      : ''
+            {outlineItems.length > 0 && (
+              <div className="flex shrink-0 border-b border-slate-200 text-[11px] font-medium">
+                <button
+                  type="button"
+                  onClick={() => setNavTab('pages')}
+                  className={`flex-1 py-1.5 transition-colors ${
+                    navTab === 'pages'
+                      ? 'border-b-2 border-blue-800 text-slate-900'
+                      : 'text-slate-500 hover:text-slate-800'
                   }`}
-                  style={{
-                    left: `${rect.leftPct}%`,
-                    top: `${rect.topPct}%`,
-                    width: `${rect.widthPct}%`,
-                    height: `${rect.heightPct}%`,
-                  }}
-                />
-              ))}
+                >
+                  Pages
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNavTab('outline')}
+                  className={`flex-1 py-1.5 transition-colors ${
+                    navTab === 'outline'
+                      ? 'border-b-2 border-blue-800 text-slate-900'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Outline
+                </button>
+              </div>
+            )}
+
+            <div className="workspace-scroll flex-1 overflow-y-auto p-2">
+              {navTab === 'outline' && outlineItems.length > 0 ? (
+                <ul className="space-y-1">
+                  {outlineItems.map((entry, idx) => (
+                    <li key={`${entry.title}-${idx}`}>
+                      <button
+                        type="button"
+                        disabled={!entry.pageNumber}
+                        onClick={() => entry.pageNumber && onPageChange(entry.pageNumber)}
+                        style={{ paddingLeft: `${6 + entry.level * 8}px` }}
+                        className="flex w-full items-start justify-between gap-1 rounded px-1.5 py-1 text-left text-[11px] leading-4 text-slate-700 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                      >
+                        <span className="min-w-0 flex-1 line-clamp-2">{entry.title}</span>
+                        {entry.pageNumber && (
+                          <span className="shrink-0 font-mono text-[10px] tabular-nums text-slate-400">
+                            {entry.pageNumber}
+                          </span>
+                        )}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="space-y-2">
+                  {Array.from({ length: pageCount }, (_, i) => i + 1).map((p) => (
+                    <PageThumbnail
+                      key={`${activeRecord.meta.id}-thumb-${p}`}
+                      record={activeRecord}
+                      pageNumber={p}
+                      isActive={p === safePage}
+                      hitCount={hitCountByPage.get(p) ?? 0}
+                      onSelect={onPageChange}
+                    />
+                  ))}
+                </div>
+              )}
             </div>
-          </div>
+          </nav>
         )}
+
+        {/* Rendered PDF page + fast CSS highlight overlay */}
+        <div
+          ref={containerRef}
+          className="workspace-scroll flex-1 overflow-auto p-4 sm:p-5"
+          data-testid="pdf-viewer-canvas-scroll"
+        >
+          {renderError ? (
+            <div className="mx-auto max-w-sm rounded-lg border border-red-200 bg-red-50 p-4 text-center text-sm text-red-900">
+              {renderError}
+            </div>
+          ) : (
+            <div
+              ref={pageFrameRef}
+              className="relative mx-auto overflow-hidden rounded-sm border border-slate-300/80 bg-white shadow-sm"
+              style={{ width: `${pageSize.width}px`, height: `${pageSize.height}px` }}
+              data-testid="pdf-page-frame"
+              data-page={safePage}
+              data-highlight-count={highlightRects.length}
+            >
+              <canvas
+                ref={canvasRef}
+                role="img"
+                aria-label={`Page ${safePage} of ${activeRecord.meta.name}`}
+                className="block h-full w-full"
+                data-testid="pdf-canvas"
+              />
+              {/* Hardware-accelerated highlight layer decoupled from canvas redraw */}
+              <div className="pointer-events-none absolute inset-0" aria-hidden="true">
+                {highlightRects.map((rect) => (
+                  <div
+                    key={rect.id}
+                    data-testid="pdf-highlight-rect"
+                    className={`pdf-highlight-box ${
+                      rect.matchGroup === activeRectGroup || rect.exact
+                        ? 'pdf-highlight-box-active'
+                        : ''
+                    }`}
+                    style={{
+                      left: `${rect.leftPct}%`,
+                      top: `${rect.topPct}%`,
+                      width: `${rect.widthPct}%`,
+                      height: `${rect.heightPct}%`,
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Subtle status footer */}

@@ -16,7 +16,12 @@ import type {
   SortDirection,
   SortMode,
 } from '../types';
-import { buildMatchLabel, parseAnswerSegments, tokenizeQuery } from '../utils/searchUtils';
+import {
+  buildMatchLabel,
+  type InstantLocalMatch,
+  parseAnswerSegments,
+  tokenizeQuery,
+} from '../utils/searchUtils';
 import { HighlightedText } from './HighlightedText';
 import { ProgressBanner } from './ProgressBanner';
 
@@ -44,9 +49,13 @@ interface ResultsListProps {
   onTermFilterChange: (term: string) => void;
   onResetFilters: () => void;
   onOpenMatch: (match: SearchMatch) => void;
+  onOpenLocalMatch: (match: InstantLocalMatch) => void;
   onToggleBookmark: (match: SearchMatch) => void;
   onCancelSearch: () => void;
   onExportCsv: () => void;
+  onExportMarkdown: () => void;
+  instantLocalMatches: InstantLocalMatch[];
+  draftQuery: string;
 }
 
 export function getBookmarkKey(match: SearchMatch): string {
@@ -89,9 +98,13 @@ export function ResultsList({
   onTermFilterChange,
   onResetFilters,
   onOpenMatch,
+  onOpenLocalMatch,
   onToggleBookmark,
   onCancelSearch,
   onExportCsv,
+  onExportMarkdown,
+  instantLocalMatches,
+  draftQuery,
 }: ResultsListProps) {
   const cardRefs = useRef<Map<string, HTMLElement>>(new Map());
 
@@ -189,15 +202,28 @@ export function ResultsList({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={onExportCsv}
-              disabled={visibleMatches.length === 0}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
-            >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Export CSV</span>
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={onExportMarkdown}
+                disabled={visibleMatches.length === 0 && !answer.trim()}
+                data-testid="export-search-md-btn"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Markdown</span>
+              </button>
+              <button
+                type="button"
+                onClick={onExportCsv}
+                disabled={visibleMatches.length === 0}
+                data-testid="export-search-csv-btn"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Export CSV</span>
+              </button>
+            </div>
           </div>
 
           {/* Filter row */}
@@ -310,16 +336,72 @@ export function ResultsList({
             ))}
           </div>
         ) : !hasSearched && allMatches.length === 0 ? (
-          <div className="flex h-full min-h-[240px] flex-col items-center justify-center rounded-xl border border-slate-200 bg-white px-6 py-12 text-center">
-            <FileSearch className="h-8 w-8 text-slate-400" aria-hidden="true" />
-            <h3 className="mt-3 font-display text-base font-semibold text-slate-900">
-              Ready to search your PDFs
-            </h3>
-            <p className="mt-1.5 max-w-md text-sm leading-6 text-slate-600">
-              Ask any question in plain English above to get a direct cited answer, ranked
-              passages with page numbers, highlighted snippets, and match explanations.
-            </p>
-          </div>
+          instantLocalMatches.length > 0 ? (
+            <div className="space-y-3" data-testid="instant-local-results">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-xs text-slate-600">
+                <span className="font-medium text-slate-800">
+                  Instant keyword preview ({instantLocalMatches.length}{' '}
+                  {instantLocalMatches.length === 1 ? 'page' : 'pages'})
+                </span>
+                <span className="text-slate-500">
+                  Press Enter or click Find passages for a synthesized answer.
+                </span>
+              </div>
+              {instantLocalMatches.map((item) => (
+                <article
+                  key={item.id}
+                  data-testid="instant-local-card"
+                  className="rounded-lg border border-slate-200 bg-white p-4 transition-colors hover:border-slate-300"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5 text-slate-600">
+                      <span className="min-w-0 truncate font-medium text-slate-900" title={item.fileName}>
+                        {item.fileName}
+                      </span>
+                      <span aria-hidden="true" className="shrink-0 text-slate-300">
+                        ·
+                      </span>
+                      <span className="shrink-0 whitespace-nowrap font-mono tabular-nums">
+                        p. {item.pageNumber}
+                      </span>
+                      <span aria-hidden="true" className="shrink-0 text-slate-300">
+                        ·
+                      </span>
+                      <span className="shrink-0 whitespace-nowrap font-mono tabular-nums">
+                        {item.hitCount} {item.hitCount === 1 ? 'hit' : 'hits'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenLocalMatch(item)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded px-2 py-0.5 text-xs font-medium text-blue-800 transition-colors hover:bg-blue-50 whitespace-nowrap"
+                    >
+                      Open page {item.pageNumber}
+                      <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </div>
+                  <p className="mt-2 text-[13.5px] leading-6 text-slate-800">
+                    <HighlightedText
+                      text={item.preview}
+                      terms={tokenizeQuery(draftQuery)}
+                      exactPhrase={item.matchedTerm}
+                    />
+                  </p>
+                </article>
+              ))}
+            </div>
+          ) : (
+            <div className="flex h-full min-h-[240px] flex-col items-center justify-center rounded-xl border border-slate-200 bg-white px-6 py-12 text-center">
+              <FileSearch className="h-8 w-8 text-slate-400" aria-hidden="true" />
+              <h3 className="mt-3 font-display text-base font-semibold text-slate-900">
+                Ready to search your PDFs
+              </h3>
+              <p className="mt-1.5 max-w-md text-sm leading-6 text-slate-600">
+                Type a keyword for instant local preview matches, or ask a question in plain
+                English for a direct cited answer and ranked passages.
+              </p>
+            </div>
+          )
         ) : allMatches.length === 0 ? (
           <div className="space-y-3">
             {answer && (

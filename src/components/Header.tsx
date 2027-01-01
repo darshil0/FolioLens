@@ -1,4 +1,4 @@
-import { Upload } from 'lucide-react';
+import { Keyboard, Upload } from 'lucide-react';
 
 export type WorkspaceTab = 'search' | 'viewer' | 'compare';
 
@@ -9,6 +9,7 @@ interface HeaderProps {
   onToggleSidebar: () => void;
   onUploadClick: () => void;
   onLoadSamples: () => void;
+  onOpenShortcuts: () => void;
 }
 
 export function Header({
@@ -18,6 +19,7 @@ export function Header({
   onToggleSidebar,
   onUploadClick,
   onLoadSamples,
+  onOpenShortcuts,
 }: HeaderProps) {
   return (
     <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-white px-3 sm:gap-8 sm:px-6">
@@ -94,8 +96,18 @@ export function Header({
         )}
       </nav>
 
-      {/* Zone 3: Single primary action */}
-      <div className="flex items-center shrink-0">
+      {/* Zone 3: Primary upload action + subtle shortcuts button */}
+      <div className="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={onOpenShortcuts}
+          aria-label="Keyboard shortcuts"
+          title="Keyboard shortcuts (?)"
+          data-testid="header-shortcuts-btn"
+          className="hidden h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 sm:inline-flex"
+        >
+          <Keyboard className="h-4 w-4" aria-hidden="true" />
+        </button>
         <button
           type="button"
           onClick={onUploadClick}

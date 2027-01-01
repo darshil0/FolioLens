@@ -6,6 +6,7 @@ import {
   filterMatches,
   findFlexiblePhraseRanges,
   findHighlightRanges,
+  findInstantLocalMatches,
   formatFileSize,
   matchesToCsv,
   parseRecentSearches,
@@ -129,6 +130,32 @@ test('matchesToCsv outputs header row and all match rows safely', () => {
   assert.equal(lines.length, 4);
   assert.ok(lines[0].includes('Context Snippet'));
   assert.ok(lines[1].includes('Alpha.pdf'));
+  assert.ok(!lines[0].includes('Direct Answer'));
+
+  const withAnswer = matchesToCsv(sampleMatches, 'retention policy', {
+    directAnswer: '=30 days after termination.',
+  });
+  const answerLines = withAnswer.trim().split('\r\n');
+  assert.ok(answerLines[0].includes('Direct Answer'));
+  assert.ok(answerLines[1].includes("'=30 days after termination."));
+});
+
+test('findInstantLocalMatches finds exact phrase and keyword matches across line breaks', () => {
+  const docs = [
+    {
+      id: 'd1',
+      name: 'Handbook.pdf',
+      pages: [
+        { pageNumber: 1, text: 'Welcome to the company guide.' },
+        { pageNumber: 2, text: 'Employees receive 20 paid\nvacation days every year.' },
+      ],
+    },
+  ];
+  const hits = findInstantLocalMatches(docs, 'vacation days');
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].pageNumber, 2);
+  assert.ok(hits[0].hitCount >= 2);
+  assert.match(hits[0].preview, /paid vacation days/);
 });
 
 test('parseRecentSearches sanitizes corrupted match items and addRecentSearch deduplicates', () => {

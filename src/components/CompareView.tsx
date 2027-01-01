@@ -5,6 +5,7 @@ import {
   Columns2,
   Download,
   FileSearch,
+  GitCompareArrows,
   Link2,
   Loader2,
   Search,
@@ -12,7 +13,12 @@ import {
   X,
 } from 'lucide-react';
 import type { LoadedPdfRecord } from '../utils/pdfService';
-import type { ProgressState, SearchMatch } from '../types';
+import type {
+  ComparisonDiffSeverity,
+  DocumentComparisonDiff,
+  ProgressState,
+  SearchMatch,
+} from '../types';
 import {
   comparisonToCsv,
   findMatchingPagesForTerm,
@@ -20,13 +26,14 @@ import {
   partitionMatchesByDocs,
 } from '../utils/compareUtils';
 import { buildMatchLabel, tokenizeQuery } from '../utils/searchUtils';
-import { triggerTextDownload } from '../utils/exportUtils';
+import { formatComparisonAsMarkdown, slugifyFilename, triggerTextDownload } from '../utils/exportUtils';
+import { parsePageRange } from '../utils/pageRangeUtils';
 import { ApiKeyNotice } from './ApiKeyNotice';
 import { PdfViewer } from './PdfViewer';
 import { HighlightedText } from './HighlightedText';
 import { ProgressBanner } from './ProgressBanner';
 
-export type CompareMode = 'pdfs' | 'clauses';
+export type CompareMode = 'pdfs' | 'clauses' | 'diff';
 
 interface CompareViewProps {
   records: LoadedPdfRecord[];
@@ -64,6 +71,18 @@ interface CompareViewProps {
   onSummarizeDocument: (docId: string) => void;
   onUploadClick: () => void;
   onLoadSamples: () => void;
+  comparisonDiff: DocumentComparisonDiff | null;
+  isComparingDiff: boolean;
+  compareProgress?: ProgressState | null;
+  compareError?: { variant: 'missing' | 'error'; message: string } | null;
+  onAnalyzeDiff: (options: {
+    focusQuery: string;
+    leftPages: number[] | null;
+    rightPages: number[] | null;
+  }) => void;
+  onCancelDiff: () => void;
+  onDismissDiffError: () => void;
+  onJumpToDiffQuote: (side: 'left' | 'right', page: number, quote: string) => void;
 }
 
 function strengthTextColor(score: number): string {
@@ -108,9 +127,21 @@ export function CompareView({
   onSummarizeDocument,
   onUploadClick,
   onLoadSamples,
+  comparisonDiff,
+  isComparingDiff,
+  compareProgress,
+  compareError,
+  onAnalyzeDiff,
+  onCancelDiff,
+  onDismissDiffError,
+  onJumpToDiffQuote,
 }: CompareViewProps) {
   const [syncPages, setSyncPages] = useState(false);
   const [mobileSide, setMobileSide] = useState<'left' | 'right'>('left');
+  const [diffFocus, setDiffFocus] = useState('');
+  const [leftRangeInput, setLeftRangeInput] = useState('');
+  const [rightRangeInput, setRightRangeInput] = useState('');
+  const [severityFilter, setSeverityFilter] = useState<'all' | ComparisonDiffSeverity>('all');
 
   const leftRecord = useMemo(
     () => records.find((r) => r.meta.id === leftDocId) ?? records[0] ?? null,
@@ -124,6 +155,34 @@ export function CompareView({
       records[0] ??
       null,
     [records, rightDocId]
+  );
+
+  const parsedLeftRange = useMemo(
+    () => parsePageRange(leftRangeInput, leftRecord?.meta.pageCount ?? 1),
+    [leftRangeInput, leftRecord?.meta.pageCount]
+  );
+  const parsedRightRange = useMemo(
+    () => parsePageRange(rightRangeInput, rightRecord?.meta.pageCount ?? 1),
+    [rightRangeInput, rightRecord?.meta.pageCount]
+  );
+
+  const filteredFindings = useMemo(() => {
+    if (!comparisonDiff) return [];
+    if (severityFilter === 'all') return comparisonDiff.findings;
+    return comparisonDiff.findings.filter((f) => f.severity === severityFilter);
+  }, [comparisonDiff, severityFilter]);
+
+  const conflictCount = useMemo(
+    () => comparisonDiff?.findings.filter((f) => f.severity === 'conflict').length ?? 0,
+    [comparisonDiff]
+  );
+  const differenceCount = useMemo(
+    () => comparisonDiff?.findings.filter((f) => f.severity === 'difference').length ?? 0,
+    [comparisonDiff]
+  );
+  const alignedCount = useMemo(
+    () => comparisonDiff?.findings.filter((f) => f.severity === 'aligned').length ?? 0,
+    [comparisonDiff]
   );
 
   const { leftMatches, rightMatches } = useMemo(
@@ -255,38 +314,65 @@ export function CompareView({
       <div className="shrink-0 border-b border-slate-200 bg-white px-4 py-2.5 sm:px-6">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           {/* Mode toggle */}
-          <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 shrink-0">
+          <div className="flex max-w-full items-center gap-1 rounded-lg bg-slate-100 p-0.5 sm:shrink-0">
             <button
               type="button"
               onClick={() => onCompareModeChange('pdfs')}
               aria-pressed={compareMode === 'pdfs'}
+              aria-label="Side-by-side PDFs"
               data-testid="compare-mode-pdfs"
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap sm:flex-none sm:px-2.5 ${
                 compareMode === 'pdfs'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Columns2 className="h-3.5 w-3.5" aria-hidden="true" />
-              Side-by-side PDFs
+              <Columns2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="sm:hidden">PDFs</span>
+              <span className="hidden sm:inline">Side-by-side PDFs</span>
             </button>
             <button
               type="button"
               onClick={() => onCompareModeChange('clauses')}
               aria-pressed={compareMode === 'clauses'}
+              aria-label="Clauses and results"
               data-testid="compare-mode-clauses"
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap sm:flex-none sm:px-2.5 ${
                 compareMode === 'clauses'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <FileSearch className="h-3.5 w-3.5" aria-hidden="true" />
+              <FileSearch className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>
-                Clauses &amp; results
+                <span className="sm:hidden">Clauses</span>
+                <span className="hidden sm:inline">Clauses &amp; results</span>
                 {totalSideMatches > 0 && (
                   <span className="ml-1 font-mono tabular-nums text-slate-500">
                     ({totalSideMatches})
+                  </span>
+                )}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onCompareModeChange('diff')}
+              aria-pressed={compareMode === 'diff'}
+              aria-label="Conflicts and diffs"
+              data-testid="compare-mode-diff"
+              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap sm:flex-none sm:px-2.5 ${
+                compareMode === 'diff'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <GitCompareArrows className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                <span className="sm:hidden">Diffs</span>
+                <span className="hidden sm:inline">Conflicts &amp; diffs</span>
+                {comparisonDiff && conflictCount > 0 && (
+                  <span className="ml-1 font-mono tabular-nums text-red-700">
+                    ({conflictCount})
                   </span>
                 )}
               </span>
@@ -520,6 +606,341 @@ export function CompareView({
               scopeToActiveDoc
               viewerLabel={`Right PDF viewer: ${rightRecord?.meta.name ?? ''}`}
             />
+          </div>
+        </div>
+      ) : compareMode === 'diff' ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div className="shrink-0 border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
+            {compareError && (
+              <div className="mb-3">
+                <ApiKeyNotice
+                  variant={compareError.variant}
+                  message={compareError.message}
+                  onDismiss={onDismissDiffError}
+                />
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (parsedLeftRange.error || parsedRightRange.error) return;
+                onAnalyzeDiff({
+                  focusQuery: diffFocus.trim(),
+                  leftPages: parsedLeftRange.pages,
+                  rightPages: parsedRightRange.pages,
+                });
+              }}
+              className="space-y-2.5"
+            >
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <div className="relative flex-1">
+                  <Search
+                    className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                    aria-hidden="true"
+                  />
+                  <label htmlFor="compare-diff-focus" className="sr-only">
+                    Optional focus topic for conflict and diff analysis
+                  </label>
+                  <input
+                    id="compare-diff-focus"
+                    type="text"
+                    value={diffFocus}
+                    onChange={(e) => setDiffFocus(e.target.value)}
+                    placeholder="Optional focus (e.g. retention, liability, termination)…"
+                    disabled={isComparingDiff}
+                    maxLength={500}
+                    className="h-9 w-full rounded-lg border border-slate-300 bg-slate-50/50 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-700/15 disabled:opacity-60"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={
+                    isComparingDiff ||
+                    !leftRecord ||
+                    !rightRecord ||
+                    Boolean(parsedLeftRange.error) ||
+                    Boolean(parsedRightRange.error)
+                  }
+                  data-testid="compare-analyze-diff-btn"
+                  className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-4 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-500 whitespace-nowrap"
+                >
+                  {isComparingDiff ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      Analyzing…
+                    </>
+                  ) : (
+                    'Analyze differences'
+                  )}
+                </button>
+                <button
+                  type="button"
+                  disabled={!comparisonDiff}
+                  onClick={() => {
+                    if (!comparisonDiff) return;
+                    const md = formatComparisonAsMarkdown(comparisonDiff);
+                    triggerTextDownload(
+                      md,
+                      `foliolens-diff-${slugifyFilename(comparisonDiff.leftDocumentName)}-vs-${slugifyFilename(comparisonDiff.rightDocumentName)}.md`
+                    );
+                  }}
+                  data-testid="compare-export-diff-md-btn"
+                  className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  Markdown
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
+                <div className="flex items-center gap-1.5">
+                  <label htmlFor="compare-left-range" className="text-slate-500 whitespace-nowrap">
+                    Left pages
+                  </label>
+                  <input
+                    id="compare-left-range"
+                    type="text"
+                    value={leftRangeInput}
+                    onChange={(e) => setLeftRangeInput(e.target.value)}
+                    placeholder={`All (1–${leftRecord?.meta.pageCount ?? 1})`}
+                    disabled={isComparingDiff}
+                    className={`h-7 w-24 rounded-md border px-2 font-mono text-[11px] text-slate-800 placeholder:text-slate-400 focus:outline-none ${
+                      parsedLeftRange.error
+                        ? 'border-red-400 bg-red-50'
+                        : 'border-slate-200 bg-slate-50 focus:border-blue-700 focus:bg-white'
+                    }`}
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <label htmlFor="compare-right-range" className="text-slate-500 whitespace-nowrap">
+                    Right pages
+                  </label>
+                  <input
+                    id="compare-right-range"
+                    type="text"
+                    value={rightRangeInput}
+                    onChange={(e) => setRightRangeInput(e.target.value)}
+                    placeholder={`All (1–${rightRecord?.meta.pageCount ?? 1})`}
+                    disabled={isComparingDiff}
+                    className={`h-7 w-24 rounded-md border px-2 font-mono text-[11px] text-slate-800 placeholder:text-slate-400 focus:outline-none ${
+                      parsedRightRange.error
+                        ? 'border-red-400 bg-red-50'
+                        : 'border-slate-200 bg-slate-50 focus:border-blue-700 focus:bg-white'
+                    }`}
+                  />
+                </div>
+                {(parsedLeftRange.error || parsedRightRange.error) && (
+                  <span role="alert" className="text-red-700">
+                    {parsedLeftRange.error || parsedRightRange.error}
+                  </span>
+                )}
+              </div>
+            </form>
+
+            {isComparingDiff && compareProgress && (
+              <div className="mt-3">
+                <ProgressBanner
+                  stage={compareProgress.stage}
+                  detail={compareProgress.detail}
+                  startedAt={compareProgress.startedAt}
+                  onCancel={onCancelDiff}
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="workspace-scroll flex-1 overflow-y-auto p-4 sm:p-6">
+            {isComparingDiff ? (
+              <div className="space-y-3">
+                {[0, 1, 2].map((i) => (
+                  <div key={i} className="rounded-lg border border-slate-200 bg-white p-4">
+                    <div className="h-3.5 w-36 rounded bg-slate-200/80" />
+                    <div className="mt-3 h-4 w-full rounded bg-slate-100" />
+                    <div className="mt-2 h-4 w-4/5 rounded bg-slate-100" />
+                  </div>
+                ))}
+              </div>
+            ) : !comparisonDiff ? (
+              <div className="mx-auto flex max-w-lg flex-col items-center justify-center rounded-xl border border-slate-200 bg-white px-6 py-12 text-center">
+                <GitCompareArrows className="h-8 w-8 text-slate-400" aria-hidden="true" />
+                <h3 className="mt-3 font-display text-base font-semibold text-slate-900">
+                  Detect conflicts and differing clauses
+                </h3>
+                <p className="mt-1.5 text-sm leading-6 text-slate-600 break-words">
+                  Compare <span className="font-medium text-slate-800 break-all sm:break-normal">{leftRecord?.meta.name}</span>{' '}
+                  against <span className="font-medium text-slate-800 break-all sm:break-normal">{rightRecord?.meta.name}</span>{' '}
+                  to surface contradictions, material differences, and missing provisions with clickable page links.
+                </p>
+              </div>
+            ) : (
+              <div className="mx-auto max-w-5xl space-y-4" data-testid="compare-diff-results">
+                <article className="rounded-lg border border-slate-200 bg-white p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-display text-xs font-semibold text-slate-900">
+                      Comparison overview
+                    </h3>
+                    <span className="font-mono text-[11px] tabular-nums text-slate-500">
+                      L: {comparisonDiff.leftPagesAnalyzed}/{comparisonDiff.leftTotalPages} pp. · R:{' '}
+                      {comparisonDiff.rightPagesAnalyzed}/{comparisonDiff.rightTotalPages} pp.
+                    </span>
+                  </div>
+                  <p className="mt-2 text-sm leading-6 text-slate-800">{comparisonDiff.overview}</p>
+                  {comparisonDiff.truncated && (
+                    <p className="mt-2 text-[11px] text-slate-500">
+                      Representative pages were sampled across one or both documents. Use the page range inputs above to target specific chapters.
+                    </p>
+                  )}
+                </article>
+
+                {/* Severity filter bar */}
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  {(
+                    [
+                      { id: 'all', label: `All (${comparisonDiff.findings.length})`, cls: 'text-slate-900' },
+                      { id: 'conflict', label: `Conflicts (${conflictCount})`, cls: 'text-red-700' },
+                      { id: 'difference', label: `Differences (${differenceCount})`, cls: 'text-amber-700' },
+                      { id: 'aligned', label: `Aligned (${alignedCount})`, cls: 'text-emerald-700' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setSeverityFilter(opt.id)}
+                      aria-pressed={severityFilter === opt.id}
+                      className={`border-b-2 pb-1 font-medium transition-colors ${
+                        severityFilter === opt.id
+                          ? `border-blue-800 ${opt.cls}`
+                          : 'border-transparent text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="space-y-3">
+                  {filteredFindings.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-slate-300 bg-white p-6 text-center text-xs text-slate-500">
+                      No findings match this filter.
+                    </div>
+                  ) : (
+                    filteredFindings.map((finding) => {
+                      const sevColor =
+                        finding.severity === 'conflict'
+                          ? 'text-red-700'
+                          : finding.severity === 'difference'
+                            ? 'text-amber-700'
+                            : 'text-emerald-700';
+                      const sevLabel =
+                        finding.severity === 'conflict'
+                          ? 'Conflict'
+                          : finding.severity === 'difference'
+                            ? 'Difference'
+                            : 'Aligned';
+
+                      return (
+                        <article
+                          key={finding.id}
+                          className="rounded-lg border border-slate-200 bg-white p-4"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h4 className="font-display text-sm font-semibold text-slate-900">
+                              {finding.topic}
+                            </h4>
+                            <span className={`font-mono text-[11px] font-semibold uppercase tracking-wide ${sevColor}`}>
+                              {sevLabel}
+                            </span>
+                          </div>
+                          <p className="mt-1.5 text-[13.5px] leading-6 text-slate-700">
+                            {finding.explanation}
+                          </p>
+                          <div className="mt-3 grid grid-cols-1 gap-3 border-t border-slate-100 pt-3 md:grid-cols-2">
+                            <div className="rounded-md bg-slate-50 p-3">
+                              <div className="flex items-center justify-between gap-2 text-[11px]">
+                                <span className="min-w-0 truncate font-medium text-slate-700">
+                                  {comparisonDiff.leftDocumentName}
+                                </span>
+                                {finding.leftPage && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onJumpToDiffQuote('left', finding.leftPage!, finding.leftQuote)
+                                    }
+                                    className="inline-flex shrink-0 items-center gap-0.5 font-mono text-blue-800 hover:underline"
+                                  >
+                                    p. {finding.leftPage}
+                                    <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                )}
+                              </div>
+                              <p className="mt-1.5 text-xs leading-5 text-slate-800">
+                                {finding.leftQuote ? `“${finding.leftQuote}”` : 'Not stated in this document.'}
+                              </p>
+                            </div>
+                            <div className="rounded-md bg-slate-50 p-3">
+                              <div className="flex items-center justify-between gap-2 text-[11px]">
+                                <span className="min-w-0 truncate font-medium text-slate-700">
+                                  {comparisonDiff.rightDocumentName}
+                                </span>
+                                {finding.rightPage && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onJumpToDiffQuote('right', finding.rightPage!, finding.rightQuote)
+                                    }
+                                    className="inline-flex shrink-0 items-center gap-0.5 font-mono text-blue-800 hover:underline"
+                                  >
+                                    p. {finding.rightPage}
+                                    <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                )}
+                              </div>
+                              <p className="mt-1.5 text-xs leading-5 text-slate-800">
+                                {finding.rightQuote ? `“${finding.rightQuote}”` : 'Not stated in this document.'}
+                              </p>
+                            </div>
+                          </div>
+                        </article>
+                      );
+                    })
+                  )}
+                </div>
+
+                {(comparisonDiff.missingFromLeft.length > 0 || comparisonDiff.missingFromRight.length > 0) && (
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    <div className="rounded-lg border border-slate-200 bg-white p-4">
+                      <h4 className="font-display text-xs font-semibold text-slate-900">
+                        Missing from {comparisonDiff.leftDocumentName}
+                      </h4>
+                      {comparisonDiff.missingFromLeft.length === 0 ? (
+                        <p className="mt-2 text-xs text-slate-500">No notable omissions detected.</p>
+                      ) : (
+                        <ul className="mt-2 list-disc space-y-1 pl-4 text-xs leading-5 text-slate-700">
+                          {comparisonDiff.missingFromLeft.map((item, i) => (
+                            <li key={`ml-${i}`}>{item}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                    <div className="rounded-lg border border-slate-200 bg-white p-4">
+                      <h4 className="font-display text-xs font-semibold text-slate-900">
+                        Missing from {comparisonDiff.rightDocumentName}
+                      </h4>
+                      {comparisonDiff.missingFromRight.length === 0 ? (
+                        <p className="mt-2 text-xs text-slate-500">No notable omissions detected.</p>
+                      ) : (
+                        <ul className="mt-2 list-disc space-y-1 pl-4 text-xs leading-5 text-slate-700">
+                          {comparisonDiff.missingFromRight.map((item, i) => (
+                            <li key={`mr-${i}`}>{item}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       ) : (

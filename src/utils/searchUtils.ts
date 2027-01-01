@@ -266,9 +266,16 @@ export function sanitizeCsvCell(value: string | number): string {
   return str;
 }
 
-export function matchesToCsv(matches: SearchMatch[], query: string): string {
+export function matchesToCsv(
+  matches: SearchMatch[],
+  query: string,
+  options?: { directAnswer?: string }
+): string {
+  const directAnswer = options?.directAnswer?.trim() ?? '';
+  const includeAnswer = directAnswer.length > 0;
   const headers = [
     'Question',
+    ...(includeAnswer ? ['Direct Answer'] : []),
     'Document',
     'Page',
     'Relevance (%)',
@@ -283,6 +290,7 @@ export function matchesToCsv(matches: SearchMatch[], query: string): string {
     lines.push(
       [
         query,
+        ...(includeAnswer ? [directAnswer] : []),
         m.fileName,
         m.pageNumber,
         Math.round(m.relevanceScore),
@@ -596,4 +604,101 @@ export function parseAnswerSegments(answer: string): AnswerSegment[] {
     segments.push({ type: 'text', value: answer.slice(cursor) });
   }
   return segments;
+}
+
+export interface InstantLocalMatch {
+  id: string;
+  fileId: string;
+  fileName: string;
+  pageNumber: number;
+  hitCount: number;
+  matchedTerm: string;
+  preview: string;
+}
+
+/**
+ * Fast client-side keyword search preview over uploaded PDF text.
+ * Runs synchronously without calling any server or AI model.
+ */
+export function findInstantLocalMatches(
+  documents: Array<Pick<PdfDocumentMeta, 'id' | 'name' | 'pages'>>,
+  rawQuery: string,
+  maxTotal = 8
+): InstantLocalMatch[] {
+  const normalizedPhrase = normalizeForSearch(rawQuery);
+  if (normalizedPhrase.length < 2) return [];
+
+  const tokens = tokenizeQuery(rawQuery);
+  if (tokens.length === 0) return [];
+
+  const scored: Array<{ match: InstantLocalMatch; score: number }> = [];
+
+  for (const doc of documents) {
+    for (const page of doc.pages) {
+      if (!page.text) continue;
+      const { normalized, toOriginal } = buildNormalizedIndexMap(page.text);
+      if (!normalized) continue;
+
+      let score = 0;
+      let hitCount = 0;
+      let bestStart = -1;
+      let bestEnd = -1;
+      let matchedTerm = '';
+
+      const phraseIdx = normalized.indexOf(normalizedPhrase);
+      if (phraseIdx !== -1 && tokens.length > 1) {
+        score += 100;
+        hitCount += 1;
+        bestStart = toOriginal[phraseIdx] ?? 0;
+        bestEnd = (toOriginal[phraseIdx + normalizedPhrase.length - 1] ?? bestStart) + 1;
+        matchedTerm = normalizedPhrase;
+      }
+
+      for (const token of tokens) {
+        let count = 0;
+        let idx = normalized.indexOf(token);
+        while (idx !== -1 && count < 10) {
+          if (bestStart === -1) {
+            bestStart = toOriginal[idx] ?? 0;
+            bestEnd = (toOriginal[idx + token.length - 1] ?? bestStart) + 1;
+            matchedTerm = token;
+          }
+          count += 1;
+          idx = normalized.indexOf(token, idx + Math.max(1, token.length));
+        }
+        if (count > 0) {
+          hitCount += count;
+          score += 12 + count * 3 + Math.min(token.length, 8);
+        }
+      }
+
+      if (hitCount > 0 && bestStart >= 0) {
+        const start = Math.max(0, bestStart - 56);
+        const end = Math.min(page.text.length, bestEnd + 112);
+        const rawSnippet = page.text.slice(start, end).replace(/\s+/g, ' ').trim();
+        const preview = `${start > 0 ? '…' : ''}${rawSnippet}${end < page.text.length ? '…' : ''}`;
+        scored.push({
+          score,
+          match: {
+            id: `local-${doc.id}-p${page.pageNumber}`,
+            fileId: doc.id,
+            fileName: doc.name,
+            pageNumber: page.pageNumber,
+            hitCount,
+            matchedTerm,
+            preview,
+          },
+        });
+      }
+    }
+  }
+
+  return scored
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (a.match.fileName !== b.match.fileName) return a.match.fileName.localeCompare(b.match.fileName);
+      return a.match.pageNumber - b.match.pageNumber;
+    })
+    .slice(0, maxTotal)
+    .map((entry) => entry.match);
 }

@@ -5,6 +5,8 @@ import {
   findMatchingPagesForTerm,
   findSharedTermsBetweenMatches,
   partitionMatchesByDocs,
+  selectPagesForComparison,
+  validateComparisonDiffPayload,
 } from './compareUtils.ts';
 import type { PdfDocumentMeta, SearchMatch } from '../types.ts';
 
@@ -100,4 +102,47 @@ test('comparisonToCsv outputs Left and Right sides safely with formula escaping'
   assert.match(csv, /Side,Question,Document,Page/);
   assert.match(csv, /Left,'=SUM\(A1\),Acme\.pdf,1,95/);
   assert.match(csv, /Right,'=SUM\(A1\),Northwind\.pdf,4,91/);
+});
+
+test('selectPagesForComparison samples evenly when over budget and validateComparisonDiffPayload sorts conflicts first', () => {
+  const pages = Array.from({ length: 10 }, (_, i) => ({
+    pageNumber: i + 1,
+    text: `Page ${i + 1} `.repeat(80),
+  }));
+  const budget = selectPagesForComparison(pages, pages, 4000, 1000);
+  assert.equal(budget.truncated, true);
+  assert.ok(budget.leftPages.length < 10);
+  assert.equal(budget.leftPages[0].pageNumber, 1);
+  assert.equal(budget.leftPages[budget.leftPages.length - 1].pageNumber, 10);
+
+  const validated = validateComparisonDiffPayload(
+    {
+      overview: 'Two retention windows conflict.',
+      findings: [
+        { topic: 'Encryption', severity: 'aligned', explanation: 'Both use AES-256.', leftPage: 1, rightPage: 1 },
+        { topic: 'Breach SLA', severity: 'conflict', explanation: '24h vs 72h.', leftPage: 99, rightPage: 0 },
+      ],
+      missingFromLeft: ['Subprocessor notice'],
+      missingFromRight: [],
+    },
+    {
+      leftDocumentId: 'l1',
+      leftDocumentName: 'Left.pdf',
+      leftPageCount: 5,
+      rightDocumentId: 'r1',
+      rightDocumentName: 'Right.pdf',
+      rightPageCount: 4,
+      focusQuery: 'retention',
+      leftPagesAnalyzed: 5,
+      leftTotalPages: 5,
+      rightPagesAnalyzed: 4,
+      rightTotalPages: 4,
+      truncated: false,
+      model: 'gemini-helium',
+    }
+  );
+  assert.equal(validated.findings[0].severity, 'conflict');
+  assert.equal(validated.findings[0].leftPage, 5);
+  assert.equal(validated.findings[0].rightPage, null);
+  assert.deepEqual(validated.missingFromLeft, ['Subprocessor notice']);
 });

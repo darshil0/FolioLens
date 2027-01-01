@@ -2,10 +2,13 @@ import { type DragEvent, useCallback, useEffect, useMemo, useRef, useState } fro
 import { FileText, Loader2, Upload } from 'lucide-react';
 import {
   isApiErrorResponse,
+  isCompareSuccess,
   isSearchSuccess,
   isSummarizeSuccess,
   type ApiHealthResponse,
   type BookmarkedPassage,
+  type CompareApiRequest,
+  type DocumentComparisonDiff,
   type DocumentSummary,
   type ProgressState,
   type SearchApiRequest,
@@ -18,10 +21,13 @@ import {
 import {
   addRecentSearch,
   filterMatches,
+  findInstantLocalMatches,
+  type InstantLocalMatch,
   matchesToCsv,
   parseRecentSearches,
   sortMatches,
 } from './utils/searchUtils';
+import { filterDocumentPagesByRange, parsePageRange } from './utils/pageRangeUtils';
 import type { LoadedPdfRecord } from './utils/pdfService';
 import {
   loadAndIndexPdf,
@@ -43,7 +49,9 @@ import {
 import {
   buildBookmarksPrintHtml,
   formatBookmarksAsMarkdown,
+  formatSearchResultsAsMarkdown,
   openPrintReport,
+  slugifyFilename,
   triggerTextDownload,
 } from './utils/exportUtils';
 import { createSamplePdfFiles } from './utils/samplePdfs';
@@ -55,6 +63,7 @@ import { PdfViewer } from './components/PdfViewer';
 import { ApiKeyNotice } from './components/ApiKeyNotice';
 import { SummaryModal } from './components/SummaryModal';
 import { CompareView, type CompareMode } from './components/CompareView';
+import { ShortcutsModal } from './components/ShortcutsModal';
 
 const HISTORY_STORAGE_KEY = 'foliolens_recent_searches_v1';
 
@@ -91,6 +100,8 @@ export default function App() {
   const searchSeqRef = useRef(0);
   const summaryAbortRef = useRef<AbortController | null>(null);
   const summarySeqRef = useRef(0);
+  const compareAbortRef = useRef<AbortController | null>(null);
+  const compareSeqRef = useRef(0);
   const recordsRef = useRef<LoadedPdfRecord[]>([]);
   const summariesRef = useRef<Record<string, DocumentSummary>>({});
   const dragDepthRef = useRef(0);
@@ -108,6 +119,7 @@ export default function App() {
   const [dismissedMissingNotice, setDismissedMissingNotice] = useState(false);
 
   const [query, setQuery] = useState('');
+  const [searchPageRange, setSearchPageRange] = useState('');
   const [submittedQuery, setSubmittedQuery] = useState('');
   const [answer, setAnswer] = useState('');
   const [allMatches, setAllMatches] = useState<SearchMatch[]>([]);
@@ -147,6 +159,14 @@ export default function App() {
   const [compareLeftExactPhrase, setCompareLeftExactPhrase] = useState<string | undefined>(undefined);
   const [compareRightExactPhrase, setCompareRightExactPhrase] = useState<string | undefined>(undefined);
   const [compareMode, setCompareMode] = useState<CompareMode>('pdfs');
+  const [comparisonDiffByPair, setComparisonDiffByPair] = useState<Record<string, DocumentComparisonDiff>>({});
+  const [isComparingDiff, setIsComparingDiff] = useState(false);
+  const [compareProgress, setCompareProgress] = useState<ProgressState | null>(null);
+  const [compareError, setCompareError] = useState<{
+    variant: 'missing' | 'error';
+    message: string;
+  } | null>(null);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   const [summariesByDocId, setSummariesByDocId] = useState<Record<string, DocumentSummary>>({});
   const [summaryModalDocId, setSummaryModalDocId] = useState<string | null>(null);
@@ -187,11 +207,19 @@ export default function App() {
     summariesRef.current = summariesByDocId;
   }, [summariesByDocId]);
 
+  const cancelDiff = useCallback(() => {
+    compareAbortRef.current?.abort();
+    compareSeqRef.current += 1;
+    setIsComparingDiff(false);
+    setCompareProgress(null);
+  }, []);
+
   // Clean up in-flight requests & pdfjs workers on unmount
   useEffect(() => {
     return () => {
       searchAbortRef.current?.abort();
       summaryAbortRef.current?.abort();
+      compareAbortRef.current?.abort();
       for (const rec of recordsRef.current) {
         rec.destroy().catch(() => {});
       }
@@ -300,13 +328,42 @@ export default function App() {
   }, []);
 
   const documents = useMemo(() => records.map((r) => r.meta), [records]);
-  const selectedTotalPages = useMemo(
-    () =>
-      documents
-        .filter((doc) => selectedDocIds.has(doc.id))
-        .reduce((sum, doc) => sum + doc.pageCount, 0),
+  const selectedDocuments = useMemo(
+    () => documents.filter((doc) => selectedDocIds.has(doc.id)),
     [documents, selectedDocIds]
   );
+  const selectedTotalPages = useMemo(
+    () => selectedDocuments.reduce((sum, doc) => sum + doc.pageCount, 0),
+    [selectedDocuments]
+  );
+  const maxSelectedPageCount = useMemo(
+    () => selectedDocuments.reduce((max, doc) => Math.max(max, doc.pageCount), 1),
+    [selectedDocuments]
+  );
+  const parsedSearchPageRange = useMemo(
+    () => parsePageRange(searchPageRange, maxSelectedPageCount),
+    [searchPageRange, maxSelectedPageCount]
+  );
+
+  const instantLocalMatches = useMemo(() => {
+    if (hasSearched || allMatches.length > 0 || isSearching || parsedSearchPageRange.error) {
+      return [];
+    }
+    const scopedDocs =
+      selectedDocuments.length > 0 ? selectedDocuments : documents;
+    const rangedDocs = scopedDocs.map((doc) =>
+      filterDocumentPagesByRange(doc, parsedSearchPageRange.pages)
+    );
+    return findInstantLocalMatches(rangedDocs, query, 8);
+  }, [
+    hasSearched,
+    allMatches.length,
+    isSearching,
+    parsedSearchPageRange,
+    selectedDocuments,
+    documents,
+    query,
+  ]);
 
   const hasSampleDocs = useMemo(
     () => documents.some((doc) => SAMPLE_FILENAMES.has(doc.name)),
@@ -455,6 +512,15 @@ export default function App() {
         delete copy[docId];
         return copy;
       });
+      setComparisonDiffByPair((prev) => {
+        const keys = Object.keys(prev).filter(
+          (k) => prev[k].leftDocumentId === docId || prev[k].rightDocumentId === docId
+        );
+        if (keys.length === 0) return prev;
+        const copy = { ...prev };
+        for (const k of keys) delete copy[k];
+        return copy;
+      });
       if (summaryModalDocId === docId) {
         summaryAbortRef.current?.abort();
         summarySeqRef.current += 1;
@@ -491,7 +557,7 @@ export default function App() {
         selectedDocIds.size > 0
           ? liveRecords.filter((r) => selectedDocIds.has(r.meta.id))
           : liveRecords;
-      if (!q || scopedRecords.length === 0) return;
+      if (!q || scopedRecords.length === 0 || parsedSearchPageRange.error) return;
 
       // Cancel any previous in-flight request so stale results cannot overwrite
       searchAbortRef.current?.abort();
@@ -516,12 +582,15 @@ export default function App() {
       try {
         const body: SearchApiRequest = {
           query: q,
-          documents: scopedRecords.map((r) => ({
-            id: r.meta.id,
-            name: r.meta.name,
-            pageCount: r.meta.pageCount,
-            pages: r.meta.pages,
-          })),
+          documents: scopedRecords.map((r) => {
+            const ranged = filterDocumentPagesByRange(r.meta, parsedSearchPageRange.pages);
+            return {
+              id: ranged.id,
+              name: ranged.name,
+              pageCount: ranged.pageCount,
+              pages: ranged.pages,
+            };
+          }),
           maxResults: 12,
         };
 
@@ -610,7 +679,7 @@ export default function App() {
         }
       }
     },
-    [query, selectedDocIds]
+    [query, selectedDocIds, parsedSearchPageRange]
   );
 
   const handleOpenMatch = useCallback(
@@ -624,6 +693,14 @@ export default function App() {
     },
     [submittedQuery, query]
   );
+
+  const handleOpenLocalMatch = useCallback((item: InstantLocalMatch) => {
+    setActiveDocId(item.fileId);
+    setViewerPage(item.pageNumber);
+    setViewerExactPhrase(item.matchedTerm || undefined);
+    setViewerHighlightQuery(item.matchedTerm || query);
+    setActiveTab('viewer');
+  }, [query]);
 
   const handleReuseSearch = useCallback(
     (entry: SearchHistoryEntry) => {
@@ -670,13 +747,25 @@ export default function App() {
 
   const handleExportCsv = useCallback(() => {
     if (visibleMatches.length === 0) return;
-    const csv = `\uFEFF${matchesToCsv(visibleMatches, submittedQuery || query)}`;
+    const csv = `\uFEFF${matchesToCsv(visibleMatches, submittedQuery || query, {
+      directAnswer: answer,
+    })}`;
     triggerTextDownload(
       csv,
       `foliolens-matches-${new Date().toISOString().slice(0, 10)}.csv`,
       'text/csv;charset=utf-8;'
     );
-  }, [visibleMatches, submittedQuery, query]);
+  }, [visibleMatches, submittedQuery, query, answer]);
+
+  const handleExportSearchMarkdown = useCallback(() => {
+    if (visibleMatches.length === 0 && !answer.trim()) return;
+    const q = submittedQuery || query;
+    const md = formatSearchResultsAsMarkdown(q, answer, visibleMatches);
+    triggerTextDownload(
+      md,
+      `foliolens-search-${slugifyFilename(q || 'results')}.md`
+    );
+  }, [visibleMatches, submittedQuery, query, answer]);
 
   const handleSortModeChange = useCallback((mode: SortMode) => {
     setSortMode(mode);
@@ -759,6 +848,135 @@ export default function App() {
       setCompareMode('pdfs');
     },
     [submittedQuery, query]
+  );
+
+  const comparePairKey = useMemo(() => {
+    const l = compareLeftDocId ?? records[0]?.meta.id ?? '';
+    const r = compareRightDocId ?? records[1]?.meta.id ?? records[0]?.meta.id ?? '';
+    return `${l}::${r}`;
+  }, [compareLeftDocId, compareRightDocId, records]);
+
+  const activeComparisonDiff = comparisonDiffByPair[comparePairKey] ?? null;
+
+  const handleAnalyzeDiff = useCallback(
+    async ({
+      focusQuery,
+      leftPages,
+      rightPages,
+    }: {
+      focusQuery: string;
+      leftPages: number[] | null;
+      rightPages: number[] | null;
+    }) => {
+      const live = recordsRef.current;
+      const leftRec = live.find((r) => r.meta.id === compareLeftDocId) ?? live[0];
+      const rightRec = live.find((r) => r.meta.id === compareRightDocId) ?? live[1] ?? live[0];
+      if (!leftRec || !rightRec) return;
+
+      const pairKey = `${leftRec.meta.id}::${rightRec.meta.id}`;
+      compareAbortRef.current?.abort();
+      const controller = new AbortController();
+      compareAbortRef.current = controller;
+      const reqSeq = compareSeqRef.current + 1;
+      compareSeqRef.current = reqSeq;
+
+      setCompareError(null);
+      setIsComparingDiff(true);
+      setCompareProgress({
+        stage: 'Comparing clauses across both PDFs…',
+        detail: `Detecting conflicts and differences between ${leftRec.meta.name} and ${rightRec.meta.name}.`,
+        startedAt: Date.now(),
+      });
+
+      try {
+        const rangedLeft = filterDocumentPagesByRange(leftRec.meta, leftPages);
+        const rangedRight = filterDocumentPagesByRange(rightRec.meta, rightPages);
+        const body: CompareApiRequest = {
+          leftDocument: {
+            id: rangedLeft.id,
+            name: rangedLeft.name,
+            pageCount: rangedLeft.pageCount,
+            pages: rangedLeft.pages,
+          },
+          rightDocument: {
+            id: rangedRight.id,
+            name: rangedRight.name,
+            pageCount: rangedRight.pageCount,
+            pages: rangedRight.pages,
+          },
+          focusQuery: focusQuery || undefined,
+        };
+
+        const response = await fetch('/api/compare', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify(body),
+        });
+
+        const payload = parseJsonSafe(await response.text());
+        if (reqSeq !== compareSeqRef.current) return;
+
+        if (!response.ok) {
+          if (isApiErrorResponse(payload) && payload.code === 'MISSING_API_KEY') {
+            setGeminiConfigured(false);
+            setDismissedMissingNotice(false);
+            setCompareError({ variant: 'missing', message: payload.error });
+          } else {
+            setCompareError({
+              variant: 'error',
+              message:
+                (isApiErrorResponse(payload) && payload.error) ||
+                `Comparison failed (HTTP ${response.status}). Please try again.`,
+            });
+          }
+          return;
+        }
+
+        if (!isCompareSuccess(payload)) {
+          setCompareError({
+            variant: 'error',
+            message: 'Received an unexpected response from the comparison server.',
+          });
+          return;
+        }
+
+        setGeminiConfigured(true);
+        setComparisonDiffByPair((prev) => ({
+          ...prev,
+          [pairKey]: payload.comparison,
+        }));
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (reqSeq !== compareSeqRef.current) return;
+        setCompareError({
+          variant: 'error',
+          message: 'Network error while comparing documents. Please try again.',
+        });
+      } finally {
+        if (reqSeq === compareSeqRef.current) {
+          setIsComparingDiff(false);
+          setCompareProgress(null);
+        }
+      }
+    },
+    [compareLeftDocId, compareRightDocId]
+  );
+
+  const handleJumpToDiffQuote = useCallback(
+    (side: 'left' | 'right', page: number, quote: string) => {
+      const shortPhrase = quote.trim().slice(0, 120) || undefined;
+      if (side === 'left') {
+        setCompareLeftPage(page);
+        setCompareLeftExactPhrase(shortPhrase);
+      } else {
+        setCompareRightPage(page);
+        setCompareRightExactPhrase(shortPhrase);
+      }
+      if (shortPhrase) setCompareHighlight(shortPhrase);
+      setCompareMode('pdfs');
+    },
+    []
   );
 
   const handleOpenSummary = useCallback(async (docId: string, forceRegenerate = false) => {
@@ -969,6 +1187,24 @@ export default function App() {
     setSidebarOpen(false);
   }, []);
 
+  const handleUpdateBookmark = useCallback(
+    (id: string, patch: { note?: string; tags?: string[] }) => {
+      setBookmarks((prev) =>
+        prev.map((bm) => {
+          if (bm.id !== id) return bm;
+          const updated: BookmarkedPassage = {
+            ...bm,
+            note: patch.note,
+            tags: patch.tags,
+          };
+          void saveStoredBookmark(updated);
+          return updated;
+        })
+      );
+    },
+    []
+  );
+
   const handleRemoveBookmark = useCallback((id: string) => {
     void deleteStoredBookmark(id);
     setBookmarks((prev) => prev.filter((b) => b.id !== id));
@@ -1007,6 +1243,110 @@ export default function App() {
   const showPersistentMissingNotice =
     geminiConfigured === false && !dismissedMissingNotice && !searchError;
 
+  // Global keyboard shortcuts for fast review and navigation
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const isEditable =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(target?.isContentEditable);
+
+      if (e.key === '?' && !isEditable) {
+        e.preventDefault();
+        setShortcutsOpen((open) => !open);
+        return;
+      }
+
+      if (isEditable || summaryModalDocId || shortcutsOpen) return;
+
+      if (e.key === '/') {
+        const inputId =
+          activeTab === 'compare' && compareMode === 'clauses'
+            ? 'compare-search-input'
+            : activeTab === 'compare' && compareMode === 'diff'
+              ? 'compare-diff-focus'
+              : activeTab === 'compare'
+                ? 'compare-shared-highlight'
+                : 'question-input';
+        const el = document.getElementById(inputId);
+        if (el) {
+          e.preventDefault();
+          el.focus();
+        }
+        return;
+      }
+
+      if (e.key === '1') {
+        setActiveTab('search');
+        return;
+      }
+      if (e.key === '2' && hasDocuments) {
+        setActiveTab('viewer');
+        return;
+      }
+      if (e.key === '3' && hasDocuments) {
+        setActiveTab('compare');
+        return;
+      }
+
+      if ((e.key === 'j' || e.key === 'k') && visibleMatches.length > 0) {
+        e.preventDefault();
+        const currIdx = visibleMatches.findIndex((m) => m.id === activeMatchId);
+        const nextIdx =
+          e.key === 'j'
+            ? currIdx < 0
+              ? 0
+              : Math.min(visibleMatches.length - 1, currIdx + 1)
+            : currIdx <= 0
+              ? 0
+              : currIdx - 1;
+        const match = visibleMatches[nextIdx];
+        if (match) {
+          setActiveMatchId(match.id);
+          setActiveDocId(match.fileId);
+          setViewerPage(match.pageNumber);
+          setViewerExactPhrase(match.matchedPhrase || undefined);
+          setViewerHighlightQuery(match.matchedPhrase || submittedQuery || query);
+        }
+        return;
+      }
+
+      if ((e.key === '[' || e.key === ']') && hasDocuments) {
+        const delta = e.key === ']' ? 1 : -1;
+        if (activeTab === 'compare') {
+          const leftDoc = recordsRef.current.find((r) => r.meta.id === compareLeftDocId) ?? recordsRef.current[0];
+          if (leftDoc) {
+            setCompareLeftPage((p) => Math.max(1, Math.min(leftDoc.meta.pageCount, p + delta)));
+          }
+        } else {
+          const doc = recordsRef.current.find((r) => r.meta.id === activeDocId) ?? recordsRef.current[0];
+          if (doc) {
+            setViewerPage((p) => Math.max(1, Math.min(doc.meta.pageCount, p + delta)));
+          }
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeTab,
+    compareMode,
+    hasDocuments,
+    visibleMatches,
+    activeMatchId,
+    submittedQuery,
+    query,
+    activeDocId,
+    compareLeftDocId,
+    summaryModalDocId,
+    shortcutsOpen,
+  ]);
+
   return (
     <div
       className="flex h-dvh flex-col overflow-hidden bg-canvas"
@@ -1038,6 +1378,7 @@ export default function App() {
         onToggleSidebar={() => setSidebarOpen(true)}
         onUploadClick={handleUploadClick}
         onLoadSamples={handleLoadSamples}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
       />
 
       {/* Drag-and-drop overlay */}
@@ -1100,6 +1441,7 @@ export default function App() {
           }
           onClearHistory={() => setRecentSearches([])}
           onOpenBookmark={handleOpenBookmark}
+          onUpdateBookmark={handleUpdateBookmark}
           onRemoveBookmark={handleRemoveBookmark}
           onClearBookmarks={handleClearBookmarks}
           onExportBookmarksMarkdown={handleExportBookmarksMarkdown}
@@ -1218,6 +1560,14 @@ export default function App() {
               onSummarizeDocument={(docId) => handleOpenSummary(docId, false)}
               onUploadClick={handleUploadClick}
               onLoadSamples={handleLoadSamples}
+              comparisonDiff={activeComparisonDiff}
+              isComparingDiff={isComparingDiff}
+              compareProgress={compareProgress}
+              compareError={compareError}
+              onAnalyzeDiff={handleAnalyzeDiff}
+              onCancelDiff={cancelDiff}
+              onDismissDiffError={() => setCompareError(null)}
+              onJumpToDiffQuote={handleJumpToDiffQuote}
             />
           ) : (
             <>
@@ -1254,21 +1604,34 @@ export default function App() {
 
                 <SearchComposer
                   query={query}
+                  pageRange={searchPageRange}
+                  pageRangeError={parsedSearchPageRange.error}
+                  maxPageCount={maxSelectedPageCount}
                   isSearching={isSearching}
                   hasDocuments={hasDocuments}
                   selectedCount={selectedDocIds.size}
                   totalDocuments={documents.length}
                   totalPages={selectedTotalPages}
                   suggestedQuestions={hasSampleDocs ? SUGGESTED_QUESTIONS : []}
-                  onQueryChange={setQuery}
+                  onQueryChange={(val) => {
+                    setQuery(val);
+                    if (!val.trim() && !isSearching) {
+                      setHasSearched(false);
+                      setAllMatches([]);
+                      setAnswer('');
+                    }
+                  }}
+                  onPageRangeChange={setSearchPageRange}
                   onSubmit={handleSearch}
                 />
 
                 <ResultsList
                   query={submittedQuery || query}
+                  draftQuery={query}
                   answer={answer}
                   allMatches={allMatches}
                   visibleMatches={visibleMatches}
+                  instantLocalMatches={instantLocalMatches}
                   documents={documents}
                   activeMatchId={activeMatchId}
                   bookmarkedMatchKeys={bookmarkedMatchKeys}
@@ -1290,9 +1653,11 @@ export default function App() {
                   onTermFilterChange={setTermFilter}
                   onResetFilters={handleResetFilters}
                   onOpenMatch={handleOpenMatch}
+                  onOpenLocalMatch={handleOpenLocalMatch}
                   onToggleBookmark={handleToggleBookmark}
                   onCancelSearch={cancelSearch}
                   onExportCsv={handleExportCsv}
+                  onExportMarkdown={handleExportSearchMarkdown}
                 />
               </div>
 
@@ -1335,6 +1700,11 @@ export default function App() {
         onClose={handleCloseSummary}
         onRegenerate={(docId) => handleOpenSummary(docId, true)}
         onJumpToPage={handleJumpToSummaryPage}
+      />
+
+      <ShortcutsModal
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
       />
     </div>
   );

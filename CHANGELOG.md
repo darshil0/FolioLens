@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+* **AI Conflict & Diff Analysis in Compare**: Added `POST /api/compare` (`gemini-helium`, `store: false`, `COMPARE_SCHEMA`) and the **Conflicts & diffs** mode inside `CompareView.tsx` to detect conflicting clauses, material differences, aligned provisions, and missing clauses with severity filters, per-side page ranges, clickable quote links into either PDF pane, Markdown export, progress/cancel, and pair caching.
+* **Editable Notes & Tags on Saved Passages**: Added optional `tags` on `BookmarkedPassage`, inline note/tag editing and tag filtering in `Sidebar.tsx`, IndexedDB persistence, and tags output in Markdown and print/PDF bookmark exports.
+* **Instant Local Keyword Preview**: Added synchronous client-side keyword search (`findInstantLocalMatches`) shown immediately in `ResultsList.tsx` as you type before running AI search, working even without a Gemini API key.
+* **Page Range Picker for Large PDFs**: Added `src/utils/pageRangeUtils.ts` (+ `pageRangeUtils.test.ts`) and inline page-range inputs in `SearchComposer.tsx` and `CompareView.tsx` (e.g. `1-5, 8`).
+* **Viewer Page Thumbnails & PDF Outline Navigation**: Added a collapsible **Pages** panel in `PdfViewer.tsx` with lazy-rendered page thumbnails, per-page match counts, and resolved PDF outline bookmarks when available.
+* **Keyboard Shortcuts & Reference Modal**: Added global shortcuts (`/`, `1`/`2`/`3`, `j`/`k`, `[`/`]`, `?`, `Escape`) in `App.tsx`, a keyboard button in `Header.tsx`, and `ShortcutsModal.tsx`.
+* **Direct Answer in CSV & Markdown Exports**: Extended `matchesToCsv` with an optional `directAnswer` column (with formula escaping) and added `formatSearchResultsAsMarkdown` + a **Markdown** export button in `ResultsList.tsx`.
 * **Side-by-Side Document Comparison**: Added the **Compare** tab (`CompareView.tsx`, `compareUtils.ts`, `compareUtils.test.ts`) with **Side-by-side PDFs** (shared highlight term, live `L:X · R:Y` occurrence counts, clickable page-jump links, **Sync pages**, **Swap**, per-pane **Summary**, mobile pane switcher) and **Clauses & results** (integrated search, shared terms, local keyword hits, and comparison CSV export).
 * **Direct Synthesized Answers & Inline Citations**: Updated `POST /api/search` to return a concise `answer` grounded in cited passages with citation remapping after sorting (`remapAnswerCitations`, `parseAnswerSegments`) and clickable `[n]` source buttons in `ResultsList.tsx`.
 * **Local Persistence (IndexedDB)**: Added `src/utils/storage.ts` to keep uploaded PDFs, summaries, and saved passages across browser refreshes.

@@ -12,7 +12,11 @@ import {
   selectPagesForSummary,
   validateDocumentSummaryPayload,
 } from './src/utils/summaryUtils.ts';
-import type { SearchApiRequest, SummarizeApiRequest } from './src/types.ts';
+import {
+  selectPagesForComparison,
+  validateComparisonDiffPayload,
+} from './src/utils/compareUtils.ts';
+import type { CompareApiRequest, SearchApiRequest, SummarizeApiRequest } from './src/types.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const MODEL_NAME = 'gemini-helium';
@@ -169,6 +173,66 @@ const SUMMARY_SCHEMA = {
     },
   },
   required: ['overview', 'keyTakeaways', 'keyFiguresAndDates', 'actionItemsAndRisks'],
+};
+
+const COMPARE_SCHEMA = {
+  type: 'object',
+  properties: {
+    overview: {
+      type: 'string',
+      description: 'A crisp 2 to 4 sentence summary of how the two documents compare and where the biggest conflicts or differences lie.',
+    },
+    findings: {
+      type: 'array',
+      description: 'Up to 12 substantive clause comparisons ordered with conflicts first, then differences, then aligned clauses.',
+      items: {
+        type: 'object',
+        properties: {
+          topic: {
+            type: 'string',
+            description: 'Short clause or topic label (2 to 6 words), e.g. Data retention period.',
+          },
+          severity: {
+            type: 'string',
+            enum: ['conflict', 'difference', 'aligned'],
+            description: 'conflict when clauses directly contradict; difference when terms vary materially or one narrows the other; aligned when both substantially agree.',
+          },
+          explanation: {
+            type: 'string',
+            description: 'Clear 1 to 2 sentence explanation of the conflict, difference, or alignment.',
+          },
+          leftQuote: {
+            type: 'string',
+            description: 'Short verbatim quote (1 to 2 sentences) from the left document, or empty string if absent.',
+          },
+          leftPage: {
+            type: 'integer',
+            description: 'Exact 1-indexed page number in the left document, or 0 if not present.',
+          },
+          rightQuote: {
+            type: 'string',
+            description: 'Short verbatim quote (1 to 2 sentences) from the right document, or empty string if absent.',
+          },
+          rightPage: {
+            type: 'integer',
+            description: 'Exact 1-indexed page number in the right document, or 0 if not present.',
+          },
+        },
+        required: ['topic', 'severity', 'explanation', 'leftQuote', 'leftPage', 'rightQuote', 'rightPage'],
+      },
+    },
+    missingFromLeft: {
+      type: 'array',
+      description: 'Up to 6 notable topics, protections, or clauses present in the right document but absent from the left document.',
+      items: { type: 'string' },
+    },
+    missingFromRight: {
+      type: 'array',
+      description: 'Up to 6 notable topics, protections, or clauses present in the left document but absent from the right document.',
+      items: { type: 'string' },
+    },
+  },
+  required: ['overview', 'findings', 'missingFromLeft', 'missingFromRight'],
 };
 
 function parseJsonObject<T>(rawText: string): T {
@@ -522,6 +586,133 @@ async function startServer() {
       res.json({ summary });
     } catch (err) {
       sendGeminiError(res, err, 'Unable to generate the executive summary right now. Please try again in a moment.');
+    }
+  });
+
+  app.post('/api/compare', async (req, res) => {
+    const apiKey = getApiKey();
+    if (!apiKey) {
+      res.status(503).json({
+        code: 'MISSING_API_KEY',
+        error:
+          'Gemini API key is not configured. Open Settings > Secrets to set GEMINI_API_KEY, then retry conflict analysis. You can still compare PDFs side by side and run instant keyword highlights locally.',
+      });
+      return;
+    }
+
+    const body = req.body as Partial<CompareApiRequest> | undefined;
+    const rawLeft = body?.leftDocument;
+    const rawRight = body?.rightDocument;
+    const focusQuery = typeof body?.focusQuery === 'string' ? body.focusQuery.trim().slice(0, MAX_QUERY_LENGTH) : '';
+
+    const normalizeDoc = (rawDoc: CompareApiRequest['leftDocument'] | undefined) => {
+      if (!rawDoc || typeof rawDoc.id !== 'string' || typeof rawDoc.name !== 'string' || !Array.isArray(rawDoc.pages)) {
+        return null;
+      }
+      const cleanPages = rawDoc.pages
+        .slice(0, MAX_PAGES_PER_DOC)
+        .filter((p) => p && Number.isFinite(Number(p.pageNumber)) && typeof p.text === 'string')
+        .map((p) => ({
+          pageNumber: Math.max(1, Math.min(MAX_PAGES_PER_DOC, Math.round(Number(p.pageNumber)))),
+          text: p.text,
+        }));
+      const id = sanitizePromptAttr(rawDoc.id.slice(0, 120));
+      const promptName = sanitizePromptAttr(rawDoc.name.slice(0, 200));
+      if (!id || !promptName) return null;
+      const pageCount = Math.max(
+        1,
+        Math.min(MAX_PAGES_PER_DOC, Math.round(Number(rawDoc.pageCount) || cleanPages.length || 1))
+      );
+      return {
+        rawId: rawDoc.id.slice(0, 120),
+        displayName: rawDoc.name.slice(0, 200),
+        id,
+        promptName,
+        pageCount,
+        pages: cleanPages,
+      };
+    };
+
+    const leftDoc = normalizeDoc(rawLeft);
+    const rightDoc = normalizeDoc(rawRight);
+    if (!leftDoc || !rightDoc) {
+      res.status(400).json({
+        code: 'INVALID_REQUEST',
+        error: 'Please select two valid PDF documents to compare.',
+      });
+      return;
+    }
+
+    if (leftDoc.pages.every((p) => !p.text.trim()) || rightDoc.pages.every((p) => !p.text.trim())) {
+      res.status(400).json({
+        code: 'INVALID_REQUEST',
+        error: 'Both selected PDFs must contain readable text. Run OCR on scanned pages first.',
+      });
+      return;
+    }
+
+    const budgeted = selectPagesForComparison(leftDoc.pages, rightDoc.pages);
+    const leftBlock = budgeted.leftPages.map((p) => `--- LEFT PAGE ${p.pageNumber} ---\n${p.text}`).join('\n\n');
+    const rightBlock = budgeted.rightPages.map((p) => `--- RIGHT PAGE ${p.pageNumber} ---\n${p.text}`).join('\n\n');
+
+    const prompt = [
+      'Compare the two PDF documents below and automatically identify key conflicting clauses, material differences, and aligned provisions.',
+      focusQuery
+        ? `Prioritize clauses and terms related to: ${focusQuery}`
+        : 'Focus on the most substantive obligations, deadlines, thresholds, limits, scope definitions, risks, and exceptions.',
+      budgeted.truncated
+        ? 'Note: Representative pages were sampled from one or both documents to stay within prompt limits.'
+        : 'All readable pages from the selected ranges are provided below.',
+      '',
+      `=== LEFT DOCUMENT id="${leftDoc.id}" name="${leftDoc.promptName}" totalPages=${leftDoc.pageCount} ===`,
+      leftBlock,
+      '',
+      `=== RIGHT DOCUMENT id="${rightDoc.id}" name="${rightDoc.promptName}" totalPages=${rightDoc.pageCount} ===`,
+      rightBlock,
+    ].join('\n');
+
+    const systemInstruction =
+      'You are a meticulous document reviewer comparing two PDFs side by side. Flag direct contradictions as "conflict", meaningful variations as "difference", and substantially matching clauses as "aligned". Copy quotes verbatim from the provided pages and return exact 1-indexed page numbers (or 0 if absent from that document). Never fabricate clauses, numbers, or citations.';
+
+    try {
+      const ai = createGeminiClient(apiKey);
+      const interaction = await callWithRetry(() =>
+        ai.interactions.create({
+          model: MODEL_NAME,
+          input: prompt,
+          system_instruction: systemInstruction,
+          generation_config: { thinking_level: 'low' },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: COMPARE_SCHEMA,
+          },
+          store: false,
+        })
+      );
+
+      const rawText = interaction.output_text?.trim() || '{}';
+      const parsed = parseJsonObject<Record<string, unknown>>(rawText);
+
+      const comparison = validateComparisonDiffPayload(parsed, {
+        leftDocumentId: leftDoc.rawId,
+        leftDocumentName: leftDoc.displayName,
+        leftPageCount: leftDoc.pageCount,
+        rightDocumentId: rightDoc.rawId,
+        rightDocumentName: rightDoc.displayName,
+        rightPageCount: rightDoc.pageCount,
+        focusQuery,
+        leftPagesAnalyzed: budgeted.leftPagesAnalyzed,
+        leftTotalPages: budgeted.leftTotalPages,
+        rightPagesAnalyzed: budgeted.rightPagesAnalyzed,
+        rightTotalPages: budgeted.rightTotalPages,
+        truncated: budgeted.truncated,
+        model: MODEL_NAME,
+      });
+
+      res.json({ comparison });
+    } catch (err) {
+      sendGeminiError(res, err, 'Unable to analyze clause differences right now. Please try again in a moment.');
     }
   });
 

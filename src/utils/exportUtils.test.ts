@@ -5,6 +5,8 @@ import {
   buildSummaryPrintHtml,
   escapeHtml,
   formatBookmarksAsMarkdown,
+  formatComparisonAsMarkdown,
+  formatSearchResultsAsMarkdown,
   formatSummaryAsMarkdown,
   slugifyFilename,
 } from './exportUtils.ts';
@@ -65,6 +67,8 @@ test('formatBookmarksAsMarkdown and slugifyFilename work reliably', () => {
       id: 'bm-1',
       query: 'breach deadline',
       savedAt: Date.now(),
+      note: 'Check with counsel',
+      tags: ['Legal', 'SLA'],
       match: {
         id: 'm1',
         fileId: 'd1',
@@ -80,6 +84,57 @@ test('formatBookmarksAsMarkdown and slugifyFilename work reliably', () => {
   const md = formatBookmarksAsMarkdown(bm);
   assert.match(md, /Security_Policy\.pdf \(p\. 4\)/);
   assert.match(md, /> Notify within 72 hours\./);
-  assert.ok(buildBookmarksPrintHtml(bm).includes('72 hours'));
+  assert.match(md, /\*\*Tags:\*\* Legal, SLA/);
+  assert.ok(buildBookmarksPrintHtml(bm).includes('Legal, SLA'));
   assert.equal(slugifyFilename('Acme Security Policy 2026.PDF'), 'acme-security-policy-2026');
+});
+
+test('formatSearchResultsAsMarkdown and formatComparisonAsMarkdown include direct answer and diffs', () => {
+  const searchMd = formatSearchResultsAsMarkdown('retention', 'Retained for 30 days [1].', [
+    {
+      id: 'm1',
+      fileId: 'd1',
+      fileName: 'Policy.pdf',
+      pageNumber: 2,
+      relevanceScore: 92,
+      snippet: 'Data is retained for 30 days.',
+      matchedPhrase: 'retained for 30 days',
+      reason: 'States retention period.',
+    },
+  ]);
+  assert.match(searchMd, /## Direct Answer/);
+  assert.match(searchMd, /Retained for 30 days \[1\]\./);
+  assert.match(searchMd, /### \[1\] Policy\.pdf \(p\. 2\)/);
+
+  const compMd = formatComparisonAsMarkdown({
+    leftDocumentId: 'l1',
+    leftDocumentName: 'A.pdf',
+    rightDocumentId: 'r1',
+    rightDocumentName: 'B.pdf',
+    focusQuery: 'SLA',
+    overview: 'One major conflict found.',
+    findings: [
+      {
+        id: 'f1',
+        topic: 'Notification window',
+        severity: 'conflict',
+        explanation: 'A uses 24 hours; B uses 72 hours.',
+        leftQuote: 'Notify in 24 hours.',
+        leftPage: 2,
+        rightQuote: 'Notify in 72 hours.',
+        rightPage: 4,
+      },
+    ],
+    missingFromLeft: ['Subprocessor list'],
+    missingFromRight: [],
+    leftPagesAnalyzed: 3,
+    leftTotalPages: 3,
+    rightPagesAnalyzed: 4,
+    rightTotalPages: 4,
+    truncated: false,
+    generatedAt: Date.UTC(2027, 0, 1),
+    model: 'gemini-helium',
+  });
+  assert.match(compMd, /\[CONFLICT\] Notification window/);
+  assert.match(compMd, /Missing from A\.pdf/);
 });

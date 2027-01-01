@@ -1,10 +1,11 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlignLeft,
   Bookmark,
   Clock,
   Download,
   FileText,
+  Pencil,
   Printer,
   ScanText,
   Trash2,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { BookmarkedPassage, PdfDocumentMeta, SearchHistoryEntry } from '../types';
 import { formatFileSize } from '../utils/searchUtils';
+import { parseTagsInput } from '../utils/pageRangeUtils';
 
 interface SidebarProps {
   documents: PdfDocumentMeta[];
@@ -40,6 +42,7 @@ interface SidebarProps {
   onRemoveSearch: (id: string) => void;
   onClearHistory: () => void;
   onOpenBookmark: (bookmark: BookmarkedPassage) => void;
+  onUpdateBookmark: (id: string, patch: { note?: string; tags?: string[] }) => void;
   onRemoveBookmark: (id: string) => void;
   onClearBookmarks: () => void;
   onExportBookmarksMarkdown: () => void;
@@ -80,11 +83,17 @@ export function Sidebar({
   onRemoveSearch,
   onClearHistory,
   onOpenBookmark,
+  onUpdateBookmark,
   onRemoveBookmark,
   onClearBookmarks,
   onExportBookmarksMarkdown,
   onPrintBookmarks,
 }: SidebarProps) {
+  const [editingBookmarkId, setEditingBookmarkId] = useState<string | null>(null);
+  const [draftNote, setDraftNote] = useState('');
+  const [draftTags, setDraftTags] = useState('');
+  const [tagFilter, setTagFilter] = useState('all');
+
   useEffect(() => {
     if (!mobileOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -93,6 +102,45 @@ export function Sidebar({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [mobileOpen, onCloseMobile]);
+
+  const availableTags = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const bm of bookmarks) {
+      for (const tag of bm.tags ?? []) {
+        const key = tag.toLowerCase();
+        if (!map.has(key)) map.set(key, tag);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
+  }, [bookmarks]);
+
+  const visibleBookmarks = useMemo(() => {
+    if (tagFilter === 'all') return bookmarks;
+    const needle = tagFilter.toLowerCase();
+    return bookmarks.filter((bm) => (bm.tags ?? []).some((t) => t.toLowerCase() === needle));
+  }, [bookmarks, tagFilter]);
+
+  useEffect(() => {
+    if (tagFilter !== 'all' && !availableTags.some((t) => t.toLowerCase() === tagFilter.toLowerCase())) {
+      setTagFilter('all');
+    }
+  }, [availableTags, tagFilter]);
+
+  const startEditingBookmark = (bm: BookmarkedPassage) => {
+    setEditingBookmarkId(bm.id);
+    setDraftNote(bm.note ?? '');
+    setDraftTags((bm.tags ?? []).join(', '));
+  };
+
+  const saveBookmarkEdit = (id: string) => {
+    const cleanedNote = draftNote.trim().slice(0, 500);
+    const cleanedTags = parseTagsInput(draftTags);
+    onUpdateBookmark(id, {
+      note: cleanedNote || undefined,
+      tags: cleanedTags.length > 0 ? cleanedTags : undefined,
+    });
+    setEditingBookmarkId(null);
+  };
 
   const allSelected = documents.length > 0 && selectedDocIds.size === documents.length;
 
@@ -339,44 +387,159 @@ export function Sidebar({
 
           {bookmarks.length === 0 ? (
             <p className="mt-2 text-xs leading-5 text-slate-500">
-              Bookmark passages from results to keep citations handy and export a report.
+              Bookmark passages from results to keep citations handy, add notes or tags, and export a report.
             </p>
           ) : (
-            <ul className="mt-2.5 space-y-1.5" data-testid="sidebar-bookmarks-list">
-              {bookmarks.map((bm) => (
-                <li
-                  key={bm.id}
-                  className="group flex items-start gap-1.5 rounded-lg px-2 py-1.5 transition-colors hover:bg-slate-50"
-                >
-                  <button
-                    type="button"
-                    onClick={() => onOpenBookmark(bm)}
-                    className="flex min-w-0 flex-1 items-start gap-2 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 rounded-sm"
+            <div className="mt-2.5 space-y-2">
+              {availableTags.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <label htmlFor="sidebar-bookmark-tag-filter" className="text-[11px] text-slate-500 shrink-0">
+                    Tag
+                  </label>
+                  <select
+                    id="sidebar-bookmark-tag-filter"
+                    value={tagFilter}
+                    onChange={(e) => setTagFilter(e.target.value)}
+                    data-testid="sidebar-bookmark-tag-filter"
+                    className="h-7 min-w-0 flex-1 rounded-md border border-slate-200 bg-slate-50 px-2 text-xs text-slate-800 focus:border-blue-700 focus:bg-white focus:outline-none"
                   >
-                    <Bookmark
-                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-800"
-                      aria-hidden="true"
-                    />
-                    <span className="min-w-0 flex-1">
-                      <span className="line-clamp-2 text-[12px] leading-4 text-slate-800">
-                        “{bm.match.snippet}”
-                      </span>
-                      <span className="mt-1 block truncate font-mono text-[11px] tabular-nums text-slate-500">
-                        {bm.match.fileName} · p. {bm.match.pageNumber}
-                      </span>
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onRemoveBookmark(bm.id)}
-                    aria-label="Remove saved passage"
-                    className="shrink-0 rounded p-1 text-slate-400 opacity-70 transition-opacity hover:bg-slate-200/70 hover:text-slate-800 lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
-                  >
-                    <X className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                </li>
-              ))}
-            </ul>
+                    <option value="all">All tags ({bookmarks.length})</option>
+                    {availableTags.map((tag) => (
+                      <option key={tag} value={tag}>
+                        {tag}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <ul className="space-y-1.5" data-testid="sidebar-bookmarks-list">
+                {visibleBookmarks.map((bm) => {
+                  const isEditing = editingBookmarkId === bm.id;
+                  return (
+                    <li
+                      key={bm.id}
+                      data-testid="sidebar-bookmark-item"
+                      className="group rounded-lg px-2 py-1.5 transition-colors hover:bg-slate-50"
+                    >
+                      <div className="flex items-start gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onOpenBookmark(bm)}
+                          className="flex min-w-0 flex-1 items-start gap-2 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 rounded-sm"
+                        >
+                          <Bookmark
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-800"
+                            aria-hidden="true"
+                          />
+                          <span className="min-w-0 flex-1">
+                            <span className="line-clamp-2 text-[12px] leading-4 text-slate-800">
+                              “{bm.match.snippet}”
+                            </span>
+                            <span className="mt-1 flex items-center gap-1 font-mono text-[11px] tabular-nums text-slate-500">
+                              <span className="min-w-0 truncate" title={bm.match.fileName}>
+                                {bm.match.fileName}
+                              </span>
+                              <span className="shrink-0 whitespace-nowrap">
+                                · p. {bm.match.pageNumber}
+                              </span>
+                            </span>
+                          </span>
+                        </button>
+                        <div className="flex shrink-0 items-center">
+                          <button
+                            type="button"
+                            onClick={() => (isEditing ? setEditingBookmarkId(null) : startEditingBookmark(bm))}
+                            aria-label="Edit note and tags"
+                            title="Edit note and tags"
+                            data-testid="bookmark-edit-btn"
+                            className="rounded p-1 text-slate-400 opacity-70 transition-opacity hover:bg-slate-200/70 hover:text-slate-900 lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
+                          >
+                            <Pencil className="h-3 w-3" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onRemoveBookmark(bm.id)}
+                            aria-label="Remove saved passage"
+                            className="rounded p-1 text-slate-400 opacity-70 transition-opacity hover:bg-slate-200/70 hover:text-slate-800 lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
+                          >
+                            <X className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {!isEditing && (bm.note?.trim() || (bm.tags && bm.tags.length > 0)) && (
+                        <div className="mt-1 space-y-0.5 pl-5 text-[11px] leading-4">
+                          {bm.note?.trim() && (
+                            <p className="text-slate-600 line-clamp-2" data-testid="bookmark-note-text">
+                              {bm.note.trim()}
+                            </p>
+                          )}
+                          {bm.tags && bm.tags.length > 0 && (
+                            <p className="font-mono text-[10.5px] text-blue-800/90" data-testid="bookmark-tags-text">
+                              {bm.tags.map((t) => `#${t}`).join('  ')}
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {isEditing && (
+                        <form
+                          className="mt-2 space-y-1.5 pl-5"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            saveBookmarkEdit(bm.id);
+                          }}
+                        >
+                          <label className="sr-only" htmlFor={`bm-note-${bm.id}`}>
+                            Note
+                          </label>
+                          <textarea
+                            id={`bm-note-${bm.id}`}
+                            rows={2}
+                            value={draftNote}
+                            onChange={(e) => setDraftNote(e.target.value)}
+                            placeholder="Add a note…"
+                            maxLength={500}
+                            data-testid="bookmark-note-input"
+                            className="w-full resize-none rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none"
+                          />
+                          <label className="sr-only" htmlFor={`bm-tags-${bm.id}`}>
+                            Tags (comma-separated)
+                          </label>
+                          <input
+                            id={`bm-tags-${bm.id}`}
+                            type="text"
+                            value={draftTags}
+                            onChange={(e) => setDraftTags(e.target.value)}
+                            placeholder="Tags (comma-separated)"
+                            maxLength={160}
+                            data-testid="bookmark-tags-input"
+                            className="h-7 w-full rounded-md border border-slate-300 bg-white px-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none"
+                          />
+                          <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setEditingBookmarkId(null)}
+                              className="rounded px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-200/70"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="submit"
+                              data-testid="bookmark-save-btn"
+                              className="rounded bg-blue-800 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-blue-900"
+                            >
+                              Save
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
           )}
         </section>
 

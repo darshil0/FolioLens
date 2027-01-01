@@ -1,14 +1,23 @@
 import { useEffect, useState } from 'react';
-import { Check, Copy, RefreshCw, X } from 'lucide-react';
-import type { DocumentSummary, PdfDocumentMeta, SummaryItem } from '../types';
+import { Check, Copy, Download, Printer, RefreshCw, X } from 'lucide-react';
+import type { DocumentSummary, PdfDocumentMeta, ProgressState, SummaryItem } from '../types';
 import { formatFileSize } from '../utils/searchUtils';
 import { formatSummaryAsText } from '../utils/summaryUtils';
+import {
+  buildSummaryPrintHtml,
+  formatSummaryAsMarkdown,
+  openPrintReport,
+  slugifyFilename,
+  triggerTextDownload,
+} from '../utils/exportUtils';
 import { ApiKeyNotice } from './ApiKeyNotice';
+import { ProgressBanner } from './ProgressBanner';
 
 interface SummaryModalProps {
   document: PdfDocumentMeta | null;
   summary: DocumentSummary | null;
   isLoading: boolean;
+  progress: ProgressState | null;
   error: { variant: 'missing' | 'error'; message: string } | null;
   onClose: () => void;
   onRegenerate: (docId: string) => void;
@@ -62,6 +71,7 @@ export function SummaryModal({
   document: doc,
   summary,
   isLoading,
+  progress,
   error,
   onClose,
   onRegenerate,
@@ -112,6 +122,17 @@ export function SummaryModal({
     }
   };
 
+  const handleExportMarkdown = () => {
+    if (!summary) return;
+    const md = formatSummaryAsMarkdown(summary);
+    triggerTextDownload(md, `${slugifyFilename(summary.documentName)}-summary.md`);
+  };
+
+  const handlePrintPdf = () => {
+    if (!summary) return;
+    openPrintReport(`Summary - ${summary.documentName}`, buildSummaryPrintHtml(summary));
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6"
@@ -120,14 +141,12 @@ export function SummaryModal({
       aria-labelledby="summary-modal-title"
       data-testid="summary-modal"
     >
-      {/* Backdrop */}
       <div
         className="fixed inset-0 bg-slate-900/45"
         onClick={onClose}
         aria-hidden="true"
       />
 
-      {/* Dialog panel */}
       <div className="relative z-10 flex max-h-[86vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl">
         {/* Header */}
         <div className="flex items-start justify-between gap-4 border-b border-slate-200 px-5 py-4 sm:px-6">
@@ -157,11 +176,15 @@ export function SummaryModal({
         {/* Body */}
         <div className="workspace-scroll flex-1 overflow-y-auto px-5 py-5 sm:px-6">
           {isLoading ? (
-            <div className="space-y-6" aria-busy="true" aria-live="polite">
-              <p className="text-sm font-medium text-slate-600">
-                Generating executive summary from {doc.pageCount}{' '}
-                {doc.pageCount === 1 ? 'page' : 'pages'}…
-              </p>
+            <div className="space-y-5" aria-busy="true" aria-live="polite">
+              {progress && (
+                <ProgressBanner
+                  stage={progress.stage}
+                  detail={progress.detail}
+                  startedAt={progress.startedAt}
+                  onCancel={onClose}
+                />
+              )}
               <div className="space-y-2.5">
                 <div className="h-3.5 w-24 rounded bg-slate-200/80" />
                 <div className="h-3.5 w-full rounded bg-slate-100" />
@@ -243,12 +266,12 @@ export function SummaryModal({
 
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/70 px-5 py-3 sm:px-6">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={handleCopy}
               disabled={!summary || isLoading}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {copied ? (
                 <>
@@ -258,15 +281,35 @@ export function SummaryModal({
               ) : (
                 <>
                   <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                  Copy summary
+                  Copy
                 </>
               )}
             </button>
             <button
               type="button"
+              onClick={handleExportMarkdown}
+              disabled={!summary || isLoading}
+              aria-label="Export summary as Markdown"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              Markdown
+            </button>
+            <button
+              type="button"
+              onClick={handlePrintPdf}
+              disabled={!summary || isLoading}
+              aria-label="Print summary or save as PDF"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+              PDF
+            </button>
+            <button
+              type="button"
               onClick={() => onRegenerate(doc.id)}
               disabled={isLoading}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`}

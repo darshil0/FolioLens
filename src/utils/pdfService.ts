@@ -12,6 +12,7 @@ import {
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 
 const MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB safety cap
+const SCANNED_PAGE_CHAR_THRESHOLD = 25;
 
 export interface NormalizedTextBox {
   str: string;
@@ -46,6 +47,7 @@ export interface HighlightRect {
 
 export interface LoadedPdfRecord {
   meta: PdfDocumentMeta;
+  rawBytes: ArrayBuffer;
   proxy: PDFDocumentProxy;
   geometryCache: Map<number, PageTextGeometry>;
   destroy: () => Promise<void>;
@@ -65,6 +67,24 @@ export async function loadAndIndexPdf(file: File): Promise<LoadedPdfRecord> {
   }
 
   const rawBuffer = await file.arrayBuffer();
+  return loadPdfFromArrayBuffer(rawBuffer, {
+    name: file.name,
+    sizeBytes: file.size,
+  });
+}
+
+export async function loadPdfFromArrayBuffer(
+  rawBuffer: ArrayBuffer,
+  options: {
+    id?: string;
+    name: string;
+    sizeBytes: number;
+    addedAt?: number;
+    ocrPagesOverride?: PdfPageText[];
+    ocrCompleted?: boolean;
+  }
+): Promise<LoadedPdfRecord> {
+  const storedBytes = rawBuffer.slice(0);
   const data = new Uint8Array(rawBuffer.slice(0));
 
   const loadingTask = pdfjsLib.getDocument({
@@ -81,14 +101,18 @@ export async function loadAndIndexPdf(file: File): Promise<LoadedPdfRecord> {
         ? String((err as { name: unknown }).name)
         : '';
     if (name === 'PasswordException') {
-      throw new Error(`"${file.name}" is password-protected and cannot be opened.`);
+      throw new Error(`"${options.name}" is password-protected and cannot be opened.`);
     }
-    throw new Error(`"${file.name}" could not be read as a valid PDF.`);
+    throw new Error(`"${options.name}" could not be read as a valid PDF.`);
   }
 
   const pageCount = proxy.numPages;
   const pages: PdfPageText[] = [];
+  const scannedPages: number[] = [];
   const geometryCache = new Map<number, PageTextGeometry>();
+  const overrideByPage = new Map<number, string>(
+    (options.ocrPagesOverride ?? []).map((p) => [p.pageNumber, p.text])
+  );
 
   try {
     for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
@@ -160,9 +184,20 @@ export async function loadAndIndexPdf(file: File): Promise<LoadedPdfRecord> {
         prevY = baselineY;
       }
 
-      const fullText = parts.join('');
-      pages.push({ pageNumber, text: fullText });
-      geometryCache.set(pageNumber, { fullText, boxes, spans });
+      const extractedText = parts.join('');
+      const overrideText = overrideByPage.get(pageNumber);
+      const useOverride =
+        Boolean(options.ocrCompleted) &&
+        overrideText !== undefined &&
+        overrideText.replace(/\s+/g, '').length > extractedText.replace(/\s+/g, '').length;
+
+      const finalText = useOverride ? overrideText! : extractedText;
+      pages.push({ pageNumber, text: finalText });
+      geometryCache.set(pageNumber, { fullText: finalText, boxes, spans });
+
+      if (!options.ocrCompleted && finalText.replace(/\s+/g, '').length < SCANNED_PAGE_CHAR_THRESHOLD) {
+        scannedPages.push(pageNumber);
+      }
 
       if (typeof page.cleanup === 'function') {
         page.cleanup();
@@ -173,17 +208,20 @@ export async function loadAndIndexPdf(file: File): Promise<LoadedPdfRecord> {
     throw err;
   }
 
-  const id = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const id = options.id || `doc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
   return {
     meta: {
       id,
-      name: file.name,
-      sizeBytes: file.size,
+      name: options.name,
+      sizeBytes: options.sizeBytes,
       pageCount,
-      addedAt: Date.now(),
+      addedAt: options.addedAt ?? Date.now(),
       pages,
+      scannedPages,
+      ocrCompleted: Boolean(options.ocrCompleted),
     },
+    rawBytes: storedBytes,
     proxy,
     geometryCache,
     destroy: async () => {
@@ -193,6 +231,152 @@ export async function loadAndIndexPdf(file: File): Promise<LoadedPdfRecord> {
         // Ignore teardown errors on already-destroyed workers
       }
     },
+  };
+}
+
+export interface OcrProgress {
+  currentPage: number;
+  index: number;
+  total: number;
+  status: string;
+}
+
+/**
+ * Runs client-side OCR via lazily loaded tesseract.js on the specified pages
+ * (or all detected scanned pages). Extracts both searchable text and word-level
+ * normalized highlight geometry so matches highlight cleanly in the viewer.
+ */
+export async function runOcrOnPdfRecord(
+  record: LoadedPdfRecord,
+  options?: {
+    pages?: number[];
+    onProgress?: (progress: OcrProgress) => void;
+    signal?: AbortSignal;
+  }
+): Promise<{ updatedMeta: PdfDocumentMeta; updatedGeometry: Map<number, PageTextGeometry> }> {
+  const targetPages =
+    options?.pages && options.pages.length > 0
+      ? options.pages
+      : record.meta.scannedPages && record.meta.scannedPages.length > 0
+        ? record.meta.scannedPages
+        : record.meta.pages.map((p) => p.pageNumber);
+
+  const uniquePages = Array.from(new Set(targetPages))
+    .filter((p) => p >= 1 && p <= record.meta.pageCount)
+    .sort((a, b) => a - b);
+
+  if (uniquePages.length === 0) {
+    return {
+      updatedMeta: { ...record.meta, scannedPages: [], ocrCompleted: true },
+      updatedGeometry: new Map(record.geometryCache),
+    };
+  }
+
+  options?.onProgress?.({
+    currentPage: uniquePages[0],
+    index: 0,
+    total: uniquePages.length,
+    status: 'Loading text recognition engine…',
+  });
+
+  const { createWorker } = await import('tesseract.js');
+  const worker = await createWorker('eng');
+
+  const updatedPages = record.meta.pages.map((p) => ({ ...p }));
+  const updatedGeometry = new Map(record.geometryCache);
+
+  try {
+    for (let i = 0; i < uniquePages.length; i += 1) {
+      if (options?.signal?.aborted) {
+        throw new DOMException('OCR cancelled', 'AbortError');
+      }
+
+      const pageNumber = uniquePages[i];
+      options?.onProgress?.({
+        currentPage: pageNumber,
+        index: i + 1,
+        total: uniquePages.length,
+        status: `Reading scanned page ${pageNumber} (${i + 1} of ${uniquePages.length})…`,
+      });
+
+      const pdfPage = await record.proxy.getPage(pageNumber);
+      const viewport = pdfPage.getViewport({ scale: 2 });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.ceil(viewport.width));
+      canvas.height = Math.max(1, Math.ceil(viewport.height));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        if (typeof pdfPage.cleanup === 'function') pdfPage.cleanup();
+        continue;
+      }
+
+      await pdfPage.render({
+        canvasContext: ctx,
+        canvas,
+        viewport,
+      }).promise;
+
+      const result = await worker.recognize(canvas);
+      if (typeof pdfPage.cleanup === 'function') pdfPage.cleanup();
+
+      const rawText = (result.data.text ?? '').trim();
+      const boxes: NormalizedTextBox[] = [];
+      const spans: Array<{ start: number; end: number; boxIndex: number }> = [];
+      const parts: string[] = [];
+      let cursor = 0;
+
+      const ocrWords =
+        (
+          result.data as unknown as {
+            words?: Array<{
+              text: string;
+              bbox: { x0: number; y0: number; x1: number; y1: number };
+            }>;
+          }
+        ).words ?? [];
+
+      if (ocrWords.length > 0 && canvas.width > 0 && canvas.height > 0) {
+        for (const w of ocrWords) {
+          const str = (w.text ?? '').trim();
+          if (!str) continue;
+          if (parts.length > 0) {
+            parts.push(' ');
+            cursor += 1;
+          }
+          const boxIndex = boxes.length;
+          boxes.push({
+            str,
+            bold: false,
+            xRatio: Math.max(0, Math.min(1, w.bbox.x0 / canvas.width)),
+            yRatio: Math.max(0, Math.min(1, w.bbox.y0 / canvas.height)),
+            wRatio: Math.max(0, Math.min(1, (w.bbox.x1 - w.bbox.x0) / canvas.width)),
+            hRatio: Math.max(0, Math.min(1, (w.bbox.y1 - w.bbox.y0) / canvas.height)),
+          });
+          spans.push({ start: cursor, end: cursor + str.length, boxIndex });
+          parts.push(str);
+          cursor += str.length;
+        }
+      }
+
+      const finalText = parts.length > 0 ? parts.join('') : rawText;
+      const pageIdx = updatedPages.findIndex((p) => p.pageNumber === pageNumber);
+      if (pageIdx !== -1 && finalText.length > 0) {
+        updatedPages[pageIdx] = { pageNumber, text: finalText };
+        updatedGeometry.set(pageNumber, { fullText: finalText, boxes, spans });
+      }
+    }
+  } finally {
+    await worker.terminate().catch(() => {});
+  }
+
+  return {
+    updatedMeta: {
+      ...record.meta,
+      pages: updatedPages,
+      scannedPages: [],
+      ocrCompleted: true,
+    },
+    updatedGeometry,
   };
 }
 

@@ -5,6 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import {
+  remapAnswerCitations,
   selectRelevantPagesForContext,
   validateSearchResponsePayload,
 } from './src/utils/searchUtils.ts';
@@ -90,6 +91,11 @@ async function callWithRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T
 const RESPONSE_SCHEMA = {
   type: 'object',
   properties: {
+    answer: {
+      type: 'string',
+      description:
+        'A concise 2 to 4 sentence direct answer synthesized strictly from the passages below. Cite supporting passages inline using 1-based bracketed numbers like [1] or [2] that correspond to the order of items in matches. If no passages answer the question, state that clearly.',
+    },
     matches: {
       type: 'array',
       description: 'Most relevant passages found across the provided PDF pages, ranked highest relevance first.',
@@ -120,7 +126,7 @@ const RESPONSE_SCHEMA = {
       },
     },
   },
-  required: ['matches'],
+  required: ['answer', 'matches'],
 };
 
 const SUMMARY_ITEM_SCHEMA = {
@@ -329,7 +335,7 @@ async function startServer() {
 
     const prompt = [
       `User question: ${query}`,
-      `Return up to ${maxResults} distinct, most relevant passages found inside the documents below.`,
+      `Return a concise direct answer (2 to 4 sentences) with inline bracketed citations like [1] or [2] referencing the matches array below (1-indexed), plus up to ${maxResults} distinct, most relevant passages found inside the documents below.`,
       'Include strong, moderate, and weaker partial matches when relevant so the user can filter by score, but assign honest calibrated relevanceScore integers (0-100):',
       '- 80 to 100: directly answers the question with specific facts, rules, or numbers.',
       '- 60 to 79: closely related context or partial answer.',
@@ -340,7 +346,7 @@ async function startServer() {
     ].join('\n');
 
     const systemInstruction =
-      'You are a careful document research assistant. Your job is to locate exact passages inside uploaded PDF text that answer the user question. Never fabricate quotes, document names, or page numbers. Every matchedPhrase must be copied verbatim (character-for-character) from the referenced page so the PDF viewer can highlight it immediately.';
+      'You are a careful document research assistant. Your job is to synthesize a concise, accurate answer grounded strictly in uploaded PDF text using inline [1], [2] citations that match the 1-based order of your returned matches array. Never fabricate quotes, document names, or page numbers. Every matchedPhrase must be copied verbatim (character-for-character) from the referenced page so the PDF viewer can highlight it immediately.';
 
     try {
       const ai = createGeminiClient(apiKey);
@@ -359,17 +365,45 @@ async function startServer() {
         })
       );
 
-      const rawText = interaction.output_text?.trim() || '{"matches":[]}';
-      const parsed = parseJsonObject<{ matches?: unknown[] }>(rawText);
+      const rawText = interaction.output_text?.trim() || '{"answer":"","matches":[]}';
+      const parsed = parseJsonObject<{ answer?: unknown; matches?: unknown[] }>(rawText);
 
-      const validatedMatches = validateSearchResponsePayload(
-        parsed.matches ?? [],
-        sanitizedDocs.map((d) => ({ id: d.id, name: d.name, pageCount: d.pageCount }))
-      );
+      const rawMatches = Array.isArray(parsed.matches) ? parsed.matches : [];
+      const allowedDocs = sanitizedDocs.map((d) => ({
+        id: d.id,
+        name: d.name,
+        pageCount: d.pageCount,
+      }));
+
+      // Track original 1-based index per validated match so citations stay exact after sorting
+      const taggedMatches: Array<{ origIndex: number; match: ReturnType<typeof validateSearchResponsePayload>[number] }> = [];
+      rawMatches.forEach((item, idx) => {
+        const validated = validateSearchResponsePayload([item], allowedDocs);
+        if (validated.length > 0) {
+          taggedMatches.push({
+            origIndex: idx + 1,
+            match: {
+              ...validated[0],
+              id: `${validated[0].fileId}-p${validated[0].pageNumber}-${idx}-${validated[0].relevanceScore}`,
+            },
+          });
+        }
+      });
+
+      taggedMatches.sort((a, b) => b.match.relevanceScore - a.match.relevanceScore);
+      const origToNew = new Map<number, number>();
+      const sortedMatches = taggedMatches.map((entry, sortedIdx) => {
+        origToNew.set(entry.origIndex, sortedIdx + 1);
+        return entry.match;
+      });
+
+      const rawAnswer = typeof parsed.answer === 'string' ? parsed.answer.trim().slice(0, 1600) : '';
+      const answer = remapAnswerCitations(rawAnswer, origToNew);
 
       res.json({
         query,
-        matches: validatedMatches.sort((a, b) => b.relevanceScore - a.relevanceScore),
+        answer,
+        matches: sortedMatches,
         pagesAnalyzed: context.pagesAnalyzed,
         totalPages: context.totalPages,
         truncated: context.truncated,

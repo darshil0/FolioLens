@@ -355,6 +355,9 @@ export function parseRecentSearches(raw: string | null): SearchHistoryEntry[] {
             cleanMatches.length > 0
               ? Math.max(...cleanMatches.map((m) => m.relevanceScore))
               : null,
+          ...(typeof item.answer === 'string' && item.answer.trim()
+            ? { answer: item.answer.trim().slice(0, 2000) }
+            : {}),
           matches: cleanMatches,
         };
       })
@@ -539,4 +542,58 @@ export function validateSearchResponsePayload(
   });
 
   return results;
+}
+
+/**
+ * Remaps inline 1-based citation markers like `[1]` or `[1, 3]` after matches
+ * have been validated and re-sorted, dropping any dangling citation numbers.
+ */
+export function remapAnswerCitations(
+  answer: string,
+  origToNew1Based: Map<number, number>
+): string {
+  if (!answer.trim()) return '';
+  return answer
+    .replace(/\[(\d+(?:\s*,\s*\d+)*)\]/g, (_full, group: string) => {
+      const remapped = group
+        .split(',')
+        .map((n) => origToNew1Based.get(Number(n.trim())))
+        .filter((n): n is number => n !== undefined && n >= 1);
+      const unique = Array.from(new Set(remapped));
+      if (unique.length === 0) return '';
+      return unique.map((n) => `[${n}]`).join('');
+    })
+    .replace(/[ \t]+([.,;:!?])/g, '$1')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+export type AnswerSegment =
+  | { type: 'text'; value: string }
+  | { type: 'citation'; index: number };
+
+export function parseAnswerSegments(answer: string): AnswerSegment[] {
+  if (!answer) return [];
+  const segments: AnswerSegment[] = [];
+  const re = /\[(\d+)\]/g;
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = re.exec(answer)) !== null) {
+    if (match.index > cursor) {
+      segments.push({ type: 'text', value: answer.slice(cursor, match.index) });
+    }
+    const num = Number.parseInt(match[1], 10);
+    if (Number.isFinite(num) && num >= 1) {
+      segments.push({ type: 'citation', index: num });
+    } else {
+      segments.push({ type: 'text', value: match[0] });
+    }
+    cursor = match.index + match[0].length;
+  }
+
+  if (cursor < answer.length) {
+    segments.push({ type: 'text', value: answer.slice(cursor) });
+  }
+  return segments;
 }

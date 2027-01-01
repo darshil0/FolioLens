@@ -9,6 +9,7 @@ import {
   Maximize2,
   Minus,
   Plus,
+  ScanText,
   Search,
   X,
 } from 'lucide-react';
@@ -29,6 +30,9 @@ interface PdfViewerProps {
   onPageChange: (page: number) => void;
   onHighlightQueryChange: (value: string) => void;
   onSummarizeDocument?: (docId: string) => void;
+  onRunOcrDocument?: (docId: string) => void;
+  isRunningOcr?: boolean;
+  ocrStatusText?: string | null;
   onCloseMobile?: () => void;
 }
 
@@ -42,6 +46,9 @@ export function PdfViewer({
   onPageChange,
   onHighlightQueryChange,
   onSummarizeDocument,
+  onRunOcrDocument,
+  isRunningOcr,
+  ocrStatusText,
   onCloseMobile,
 }: PdfViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -446,6 +453,31 @@ export function PdfViewer({
           </div>
         </div>
       </div>
+
+      {/* Optional scanned-page OCR prompt bar */}
+      {((activeRecord.meta.scannedPages?.length ?? 0) > 0 || isRunningOcr) && onRunOcrDocument && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-950">
+          <span className="flex items-center gap-1.5">
+            <ScanText className="h-3.5 w-3.5 shrink-0 text-amber-800" aria-hidden="true" />
+            <span>
+              {isRunningOcr
+                ? ocrStatusText || 'Running text recognition…'
+                : `${activeRecord.meta.scannedPages!.length} scanned ${
+                    activeRecord.meta.scannedPages!.length === 1 ? 'page has' : 'pages have'
+                  } little selectable text.`}
+            </span>
+          </span>
+          {!isRunningOcr && (
+            <button
+              type="button"
+              onClick={() => onRunOcrDocument(activeRecord.meta.id)}
+              className="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 transition-colors hover:bg-amber-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700"
+            >
+              Run OCR
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Rendered PDF page + fast CSS highlight overlay */}
       <div

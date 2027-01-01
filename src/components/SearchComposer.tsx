@@ -5,7 +5,8 @@ interface SearchComposerProps {
   query: string;
   isSearching: boolean;
   hasDocuments: boolean;
-  documentCount: number;
+  selectedCount: number;
+  totalDocuments: number;
   totalPages: number;
   suggestedQuestions: string[];
   onQueryChange: (value: string) => void;
@@ -16,7 +17,8 @@ export function SearchComposer({
   query,
   isSearching,
   hasDocuments,
-  documentCount,
+  selectedCount,
+  totalDocuments,
   totalPages,
   suggestedQuestions,
   onQueryChange,
@@ -26,6 +28,11 @@ export function SearchComposer({
     e.preventDefault();
     onSubmit();
   }
+
+  const scopeLabel =
+    totalDocuments > 1 && selectedCount < totalDocuments
+      ? `${selectedCount} of ${totalDocuments} PDFs`
+      : `${selectedCount} ${selectedCount === 1 ? 'PDF' : 'PDFs'}`;
 
   return (
     <div className="border-b border-slate-200 bg-white px-4 py-4 sm:px-6">
@@ -45,9 +52,11 @@ export function SearchComposer({
               value={query}
               onChange={(e) => onQueryChange(e.target.value)}
               placeholder={
-                hasDocuments
-                  ? `Ask a question across ${documentCount} ${documentCount === 1 ? 'PDF' : 'PDFs'} (${totalPages} pages)…`
-                  : 'Upload a PDF first, then ask a question in plain English…'
+                !hasDocuments
+                  ? 'Upload a PDF first, then ask a question in plain English…'
+                  : selectedCount === 0
+                    ? 'Select at least one PDF in the sidebar to search…'
+                    : `Ask a question across ${scopeLabel} (${totalPages} pages)…`
               }
               disabled={!hasDocuments || isSearching}
               maxLength={500}
@@ -56,7 +65,9 @@ export function SearchComposer({
           </div>
           <button
             type="submit"
-            disabled={!hasDocuments || isSearching || query.trim().length === 0}
+            disabled={
+              !hasDocuments || isSearching || selectedCount === 0 || query.trim().length === 0
+            }
             className="inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-slate-900 px-5 text-sm font-medium text-white transition-colors hover:bg-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600 whitespace-nowrap shrink-0"
           >
             {isSearching ? (
@@ -77,7 +88,7 @@ export function SearchComposer({
               <button
                 key={question}
                 type="button"
-                disabled={isSearching}
+                disabled={isSearching || selectedCount === 0}
                 onClick={() => {
                   onQueryChange(question);
                   onSubmit(question);
